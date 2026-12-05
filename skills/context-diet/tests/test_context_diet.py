@@ -303,6 +303,16 @@ class Rule(unittest.TestCase):
         self.assertEqual(adopted, "A")
 
 
+    def test_any_task_keeps_a_text_one_task_needs(self):
+        order = ["C", "A"]
+        per_task = {"C": {"worker": 9, "orchestrator": 5}, "A": {"worker": 8.5, "orchestrator": 7}}
+        adopted, steps = cd.decide({"C": 7, "A": 7.75}, per_task, order, {"margin": 2, "aggregate": "any_task"})
+        self.assertEqual(adopted, "A")
+        self.assertEqual(steps[0]["delta"], 2)
+        adopted, _ = cd.decide({"C": 7, "A": 7.75}, per_task, order, {"margin": 2})
+        self.assertEqual(adopted, "C")
+
+
 class Ablation(Fixture):
     def setUp(self):
         super().setUp()
@@ -446,6 +456,36 @@ class Ablation(Fixture):
         (blind / "scores.json").write_text(json.dumps(scores))
         code, out, _ = call("score", str(self.work))
         self.assertEqual(code, 1)
+
+    def test_tasks_name_their_runner_and_preflight_covers_each(self):
+        plan = json.loads((self.work / "plan.json").read_text())
+        command = plan["runner"]
+        plan["runner"] = {"runner-x": command, "runner-y": command + " --strong"}
+        plan["tasks"].append(dict(plan["tasks"][0], id="task2", runner="runner-y"))
+        (self.work / "plan.json").write_text(json.dumps(plan))
+        code, _, err = call("prepare", str(self.work))
+        self.assertEqual(code, 2)
+        self.assertIn("task task1: runner must name one of runner-x, runner-y", err)
+        plan["tasks"][0]["runner"] = "runner-x"
+        plan["reps"] = 1
+        (self.work / "plan.json").write_text(json.dumps(plan))
+        code, _, err = call("prepare", str(self.work))
+        self.assertEqual(code, 0, err)
+        code, out, _ = call("preflight", str(self.work))
+        self.assertEqual(code, 0, out)
+        self.assertEqual(out.count("PASS"), 6)
+        self.assertIn("PASS C@runner-y", out)
+        code, out, _ = call("run", str(self.work))
+        self.assertEqual(code, 0, out)
+        runs = json.loads((self.work / "runs.json").read_text())
+        used = {r["task"]: json.loads((self.work / "runs" / r["id"] / "run.json").read_text())["runner"] for r in runs}
+        self.assertEqual(used, {"task1": "runner-x", "task2": "runner-y"})
+        code, out, _ = call("blind", str(self.work))
+        self.assertEqual(code, 0, out)
+        blind = Path(json.loads((self.work / "blind.json").read_text())["path"])
+        for path in blind.rglob("*"):
+            if path.is_file():
+                self.assertNotIn("runner-", path.read_text())
 
     def test_locked_plan_cannot_change(self):
         code, _, err = call("prepare", str(self.work))

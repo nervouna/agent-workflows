@@ -9,6 +9,17 @@
 
 Each call must start a new session that loads the repository's own instruction files the way real work does, and nothing from the user level: no user-level instructions, skills, memories or hooks. Pin the model and effort so the conditions differ only in text. `preflight` checks the isolation; the notes below were verified with Claude Code 2.1 and codex-cli 0.159.0 and may change.
 
+## One runner per role
+
+Run each task on the model and effort of the role that really does it: a text an orchestrator on a frontier model can do without may still carry an implementer on a small one. When the roles differ, `runner` is a map of named commands, and each task names its own:
+
+```
+"runner": {"implementer": "claude -p ... --model <implementer model> ...", "orchestrator": "claude -p ... --model <orchestrator model> ..."},
+"tasks": [{"id": "fix-bug", "runner": "implementer", ...}, {"id": "review", "runner": "orchestrator", ...}]
+```
+
+`preflight` checks every runner in every condition, and the scorecard names each task's runner; the blind folder does not.
+
 ## Claude Code
 
 ```
