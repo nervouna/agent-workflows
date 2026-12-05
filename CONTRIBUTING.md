@@ -2,7 +2,7 @@
 
 agent-workflows is a personal project; bug reports and fixes are welcome.
 
-- **Bugs:** use the bug report form, naming the skill or command, the agent and its version, what happened and what you expected. Leave out secrets, auth files and session content.
+- **Bugs:** use the bug report form, naming the skill, the agent and its version, what happened and what you expected. Leave out secrets, auth files and session content.
 - **Security problems:** report them privately, see [SECURITY.md](SECURITY.md).
 - **Ideas and new skills:** open an issue first. The project stays small on purpose.
 

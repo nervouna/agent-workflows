@@ -13,14 +13,9 @@ PUBLIC_SKILLS = {
     "app-icon-design",
     "apple-signing-workflow",
     "context-diet",
-    "keep-calm-and-yolo-on",
-    "mcp-secrets-and-local-config",
-    "node-npm-workflow",
     "orchestrate",
     "project-memory",
-    "python-workflow",
     "repo-storefront",
-    "review-and-merge-branch",
     "simq",
 }
 
@@ -49,11 +44,6 @@ def test_public_skill_metadata() -> None:
         names.append(name)
     assert len(names) == len(set(names))
     assert set(names) == PUBLIC_SKILLS
-
-
-def test_maintenance_skill_is_internal() -> None:
-    data = frontmatter(ROOT / ".agents/skills/maintain-codex-agents/SKILL.md")
-    assert data.get("metadata", {}).get("internal") is True
 
 
 def test_catalog_covers_public_skills_with_valid_links() -> None:
