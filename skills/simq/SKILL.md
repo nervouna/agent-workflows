@@ -25,7 +25,7 @@ simq run --device "$UDID" -- xcodebuild test -scheme Alfred -destination "id=$UD
 ```
 
 - Start it in the background (in Claude Code, the Bash tool's `run_in_background: true`) and wait for the completion notice. The wait in the queue can exceed a tool's time limit; do not poll.
-- Use a simulator of your own (`xcrun simctl create <name> <device type> <runtime>`), and create it once per session: pass the same one to every run. A new simulator takes about 30 s to boot instead of 3–4 s, and its first-boot setup (wallpapers, widgets, Spotlight) loads the whole machine for minutes, the test included. A second run on a device another slot holds is refused.
+- Pick one existing simulator for the session (`xcrun simctl list devices available`) and pass the same one to every run; if the machine keeps a list of simulators for agents (as agent-guard does), take one from it. Don't create simulators: a new one takes about 30 s to boot instead of 3–4 s, its first-boot setup (wallpapers, widgets, Spotlight) loads the whole machine for minutes, the test included, and it stays on disk afterwards. A second run on a device another slot holds is refused.
 - Do not boot the device yourself, and leave out `simctl boot` and `bootstatus -b`. A device that was already booted is used as is and left booted, because simq shuts down only what it booted.
 - Point xcodebuild at the same device with `-destination id=<udid>`. Parallel testing (`-parallel-testing-enabled YES`, or a test plan that runs in parallel) boots clones of the device that the queue does not count; turn it off unless the project says otherwise.
 - Wrap the whole sequence when it needs the device more than once: `simq run --device X -- bash -c 'xcodebuild build-for-testing … && xcodebuild test-without-building …'`. A `simq run` inside another one for the same device runs directly instead of queueing again; one for a different device is refused, because it would wait on the slot its parent holds.
@@ -45,7 +45,7 @@ Exit status: the command's own; 128+N when simq was stopped by signal N before t
 {"matcher": "Bash", "hooks": [{"type": "command", "command": "\"<skill folder>/bin/simq-guard\"", "timeout": 10}]}
 ```
 
-It refuses Bash commands that run `xcodebuild test` / `test-without-building`, `simctl boot` or `simctl bootstatus -b` outside `simq run`, and says how to wrap them. The message writes simq at the path the hook was registered with; set `SIMQ_COMMAND` in the hook's command to write it another way, for example to match a permission rule. It looks at what each command in the line runs, so builds, `simctl list` / `shutdown` / `io`, macOS-destination tests and text that only mentions these commands (commit messages, heredoc bodies, grep patterns) pass. It cannot see inside scripts.
+It refuses Bash commands that run `xcodebuild test` / `test-without-building`, `simctl boot` or `simctl bootstatus -b` outside `simq run`, and says how to wrap them. The message writes simq at the path the hook was registered with; set `SIMQ_COMMAND` in the hook's command to write it another way, for example to match a permission rule. The agent-guard skill runs the same check from Codex and Antigravity hooks. It looks at what each command in the line runs, so builds, `simctl list` / `shutdown` / `io`, macOS-destination tests and text that only mentions these commands (commit messages, heredoc bodies, grep patterns) pass. It cannot see inside scripts.
 
 ## Details
 

@@ -24,6 +24,7 @@ The repository's `AGENTS.md` holds the rules coding agents follow here: treat `~
 
 | Skill | What it does |
 | --- | --- |
+| [agent-guard](skills/agent-guard/SKILL.md) | One pre-command guard for Claude Code, Codex and Antigravity hooks: refuses xcodebuild in a worktree without `-derivedDataPath`, `simctl create`, backup copies of config files and simulator tests outside simq, and says what to run instead; starts in observe mode |
 | [app-icon-design](skills/app-icon-design/SKILL.md) | Designs and prepares app icons, and makes, renders and wires up Apple's Icon Composer documents (`.icon`) for macOS and iOS |
 | [apple-signing-workflow](skills/apple-signing-workflow/SKILL.md) | Builds, packages and diagnoses signing for Apple platform apps: automatic signing, team, certificates, provisioning profiles, entitlements |
 | [context-diet](skills/context-diet/SKILL.md) | Audits a repository's agent instructions, skills and docs, moves what a machine can check into lint rules, types and tests, then runs a pre-registered blind ablation of the remaining text and deletes what fails |
