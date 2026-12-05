@@ -29,6 +29,7 @@ The repository's `AGENTS.md` holds the rules coding agents follow here: treat `~
 | [keep-calm-and-yolo-on](skills/keep-calm-and-yolo-on/SKILL.md) | Runs reviewed development of a complex feature: scoped requirements, planning, serial implementation, P0/P1 review, local task commits and final acceptance |
 | [mcp-secrets-and-local-config](skills/mcp-secrets-and-local-config/SKILL.md) | Sets up MCP servers, API keys, `.env` files and 1Password `op` flows without exposing credentials |
 | [node-npm-workflow](skills/node-npm-workflow/SKILL.md) | Handles Node, npm, npx, package manager choice, Corepack and mise-managed Node paths on macOS |
+| [orchestrate](skills/orchestrate/SKILL.md) | Runs a project as orchestrator through GitHub: issues as specs, one isolated implementer agent and one PR per issue, review by re-running the acceptance commands, then merge and release. Adapters for Claude Code, Codex, Antigravity and Pi |
 | [project-memory](skills/project-memory/SKILL.md) | Keeps durable project constraints and decisions in `.codex/project-memory.md`, so they travel with the repository |
 | [python-workflow](skills/python-workflow/SKILL.md) | Handles Python interpreters, dependencies and tests with uv and mise on macOS |
 | [review-and-merge-branch](skills/review-and-merge-branch/SKILL.md) | Reviews a committed local branch in independent rounds, fixes P0/P1 blockers, and merges it locally after a GO verdict; it does not push unless asked |

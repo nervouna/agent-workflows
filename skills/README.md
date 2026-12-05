@@ -9,6 +9,7 @@
 | [keep-calm-and-yolo-on](keep-calm-and-yolo-on/SKILL.md) | 明确当前交付和停止条件，按范围选择轻量路径或复杂功能实施流程 | 复杂实施需实现与独立审查子代理、Git 和适用测试工具；目录骨架无需完整流程，安装技能不会新增子代理能力 |
 | [mcp-secrets-and-local-config](mcp-secrets-and-local-config/SKILL.md) | 安全配置 MCP、环境文件与本地凭据 | 目标服务及其凭据；使用 1Password 流程时另需 `op`，本技能不提供任何密钥；MCP 密钥文件的路径按 Codex（`~/.codex/secrets`）写 |
 | [node-npm-workflow](node-npm-workflow/SKILL.md) | 统一 Node/npm 工具链与验证方式 | 面向 macOS、mise 管理 Node、npm 的环境；尊重项目已有包管理器配置 |
+| [orchestrate](orchestrate/SKILL.md) | 以编排者身份通过 GitHub 推进项目：issue 即规格，每个 issue 派一个隔离的实现 agent 开一个 PR，复跑验收命令审查后合并发布 | Git、已登录的 `gh`、能派发隔离子代理的 agent（Claude Code、Codex、Antigravity、Pi 各有适配说明）；`scripts/orch.py` 需要 Python 3.9+，Pi 扩展需要 Node.js 22.19+；合并、发版等按用户授予的常设权限执行 |
 | [project-memory](project-memory/SKILL.md) | 维护可随仓库流转的长期项目约束与决策 | 可读写项目文件的 agent；新建或维护记忆须有用户或项目规则授权；记忆文件固定为 `.codex/project-memory.md` |
 | [python-workflow](python-workflow/SKILL.md) | 统一 Python 解释器、依赖和测试流程 | 面向 macOS、mise 与 uv 的环境；具体 Python 版本及检查由项目决定 |
 | [review-and-merge-branch](review-and-merge-branch/SKILL.md) | 独立审查已提交分支，并通过门禁后本地合并 | Git、独立审查子代理、项目检查工具和明确的本地合并授权；不隐含远端操作授权；按 Codex 的原生子代理和 `codex review` 编写 |
