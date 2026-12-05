@@ -26,6 +26,7 @@ The repository's `AGENTS.md` holds the rules coding agents follow here: treat `~
 | --- | --- |
 | [app-icon-design](skills/app-icon-design/SKILL.md) | Designs and prepares app icons, and makes, renders and wires up Apple's Icon Composer documents (`.icon`) for macOS and iOS |
 | [apple-signing-workflow](skills/apple-signing-workflow/SKILL.md) | Builds, packages and diagnoses signing for Apple platform apps: automatic signing, team, certificates, provisioning profiles, entitlements |
+| [context-diet](skills/context-diet/SKILL.md) | Audits a repository's agent instructions, skills and docs, moves what a machine can check into lint rules, types and tests, then runs a pre-registered blind ablation of the remaining text and deletes what fails |
 | [keep-calm-and-yolo-on](skills/keep-calm-and-yolo-on/SKILL.md) | Runs reviewed development of a complex feature: scoped requirements, planning, serial implementation, P0/P1 review, local task commits and final acceptance |
 | [mcp-secrets-and-local-config](skills/mcp-secrets-and-local-config/SKILL.md) | Sets up MCP servers, API keys, `.env` files and 1Password `op` flows without exposing credentials |
 | [node-npm-workflow](skills/node-npm-workflow/SKILL.md) | Handles Node, npm, npx, package manager choice, Corepack and mise-managed Node paths on macOS |

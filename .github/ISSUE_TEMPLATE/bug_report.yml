@@ -32,6 +32,7 @@ body:
       options:
         - app-icon-design
         - apple-signing-workflow
+        - context-diet
         - keep-calm-and-yolo-on
         - mcp-secrets-and-local-config
         - node-npm-workflow
