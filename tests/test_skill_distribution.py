@@ -11,6 +11,7 @@ ROOT = Path(__file__).resolve().parents[1]
 PUBLIC_SKILLS = {
     "app-icon-design",
     "apple-signing-workflow",
+    "context-diet",
     "keep-calm-and-yolo-on",
     "mcp-secrets-and-local-config",
     "node-npm-workflow",

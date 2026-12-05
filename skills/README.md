@@ -6,6 +6,7 @@
 | --- | --- | --- |
 | [app-icon-design](app-icon-design/SKILL.md) | 探索、制作和集成应用图标，包括编写、渲染和接入 Icon Composer 文档（`.icon`） | 图片生成能力或现有素材；Apple 图标流程需要 macOS 和 Xcode 26 以上（`bin/icon-render` 用 Xcode 自带的 `ictool` 和 `actool`）；Icon Composer 应用和 GUI 自动操作是可选的 |
 | [apple-signing-workflow](apple-signing-workflow/SKILL.md) | 检查 Apple 构建、签名、描述文件及成品身份 | macOS、对应 Xcode 工具；实际签名需要用户自己的账号、证书和适用描述文件，团队从项目和用户要求确定 |
+| [context-diet](context-diet/SKILL.md) | 审计面向 agent 的指令、技能和文档，把能机械检查的要求转成 lint、类型和测试，再对剩余文本做预先登记的盲测消融，删掉没通过规则的部分 | Git、Python 3.9+；消融需要能无头运行全新会话的 agent CLI（`references/runners.md` 有 Claude Code 和 Codex 的写法，Codex 隔离用户级指令要另设 `HOME`/`CODEX_HOME`），以及另一个模型做评审；每组实验是十几次完整 agent 会话，开跑前须征得用户同意 |
 | [keep-calm-and-yolo-on](keep-calm-and-yolo-on/SKILL.md) | 明确当前交付和停止条件，按范围选择轻量路径或复杂功能实施流程 | 复杂实施需实现与独立审查子代理、Git 和适用测试工具；目录骨架无需完整流程，安装技能不会新增子代理能力 |
 | [mcp-secrets-and-local-config](mcp-secrets-and-local-config/SKILL.md) | 安全配置 MCP、环境文件与本地凭据 | 目标服务及其凭据；使用 1Password 流程时另需 `op`，本技能不提供任何密钥；MCP 密钥文件的路径按 Codex（`~/.codex/secrets`）写 |
 | [node-npm-workflow](node-npm-workflow/SKILL.md) | 统一 Node/npm 工具链与验证方式 | 面向 macOS、mise 管理 Node、npm 的环境；尊重项目已有包管理器配置 |
