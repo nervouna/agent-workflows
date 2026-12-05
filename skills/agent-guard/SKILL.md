@@ -63,6 +63,8 @@ A bug in the guard never blocks a command: on any error it lets the command thro
 
    Codex runs a new or changed hook only after the user trusts it: `/hooks` in the CLI, or Review hooks in the app.
 
+   simq's own Claude Code hook (`bin/simq-guard` in the simq skill) runs the same check as the `simq` rule. Keep it while that rule observes, and remove it once the rule is enforced, or Claude Code gets two refusals for one command.
+
 3. Fill in the `simulators` file, then try one harmless command per agent (for example `xcrun simctl create probe X Y`, which fails on its own) and check that `agent-guard log` shows it. To see a refusal, switch that rule to `enforce` for the try and back afterwards.
 
 To remove it, delete the hook entries from Claude Code's `settings.json` and Codex's `hooks.json`, the Antigravity plugin folder, and the `packages` entry in Pi's `settings.json`.
