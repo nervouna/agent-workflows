@@ -35,10 +35,10 @@ import {
 	ensureWorktree,
 	findRepoRoot,
 	listWorktrees,
+	projectApprovalProblem,
 	removeWorktree,
 	sanitizeSegment,
 	stripLeadingAt,
-	unapprovedProjectResources,
 } from "./worktree.ts";
 
 const WORKER_CHILD_ENV = "PI_ORCHESTRATE_WORKER_CHILD";
@@ -66,7 +66,6 @@ interface WorkerJob {
 	thinking?: string;
 	tools?: string;
 	approveProject?: boolean;
-	baseRef?: string;
 	sessionId: string;
 	sessionFile?: string;
 	worktreePath: string;
@@ -314,31 +313,16 @@ function nextResumeJobId(baseJobId: string, existing: Map<string, WorkerJob>): s
 const ApproveProjectParam = Type.Optional(
 	Type.Boolean({
 		description:
-			"Pass --approve so the worker loads the worktree's trust-gated project resources (.pi/settings.json, .pi extensions and skills, .agents/skills). Without it, a worktree with no saved trust decision and defaultProjectTrust \"ask\" or \"never\" skips them. Refused, and nothing started, when any file under the worktree's .pi or .agents/skills, or reached through a link there, differs from the base ref's (the merge base with origin/main by default), a link there leaves the worktree, or the worktree parent holds .agents/skills: --approve vouches only for what the user trusted, never for files a worker wrote. Pi's package installs in .pi/npm and .pi/git are removed first, so it reinstalls them from the checked .pi/settings.json. resume_worker inherits it from jobId. Default: false.",
+			"Pass --approve so the worker loads the worktree's trust-gated project resources (.pi/settings.json, .pi extensions and skills, .agents/skills). Without it, a worktree with no saved trust decision and defaultProjectTrust \"ask\" or \"never\" skips them. Allowed only when this call creates the worktree on a new branch from the default branch: with project trust Pi runs code that can reach any file in the worktree, so --approve vouches only for a checkout nobody has written to. Refused otherwise, with nothing started. Default: false.",
 	}),
 );
 
-async function checkProjectApproval(options: {
-	worktreePath: string;
-	repoRoot: string;
-	baseRef: string;
-	source: string;
-	signal?: AbortSignal;
-}): Promise<string[]> {
-	const { changed, packageCaches } = await unapprovedProjectResources(options);
-	if (changed.length) {
-		const shown = changed.slice(0, 20).join(", ") + (changed.length > 20 ? `, and ${changed.length - 20} more` : "");
-		throw new Error(
-			`Refusing --approve (${options.source}): it trusts the project resources on ${options.baseRef}, and these differ from them, so a worker may have written them: ${shown}. Nothing was started. Run without approveProject, or show the files to the user.`,
-		);
-	}
-	for (const cache of packageCaches) {
-		fs.rmSync(path.join(options.worktreePath, cache), { recursive: true, force: true });
-	}
-	return packageCaches.length
-		? [`Removed ${packageCaches.join(" and ")} so Pi reinstalls the project packages that .pi/settings.json declares.`]
-		: [];
-}
+const ResumeApproveParam = Type.Optional(
+	Type.Boolean({
+		description:
+			"Refused when true: a resumed worktree holds a worker's writes, and --approve would let Pi run them at startup. Rework runs without project resources; resume_worker never inherits approveProject.",
+	}),
+);
 
 const DispatchWorkerParams = Type.Object({
 	prompt: Type.String({ description: "Filled worker brief passed to pi -p via stdin" }),
@@ -413,7 +397,7 @@ const ResumeWorkerParams = Type.Object({
 			description: "Optional Pi --thinking override",
 		}),
 	),
-	approveProject: ApproveProjectParam,
+	approveProject: ResumeApproveParam,
 	newJobId: Type.Optional(Type.String({ description: "Optional job ID for this resumed run" })),
 });
 
@@ -840,6 +824,12 @@ export default function (pi: ExtensionAPI) {
 					baseRef: params.baseRef ?? DEFAULT_BASE_REF,
 					signal,
 				});
+				if (approveProject) {
+					const problem = await projectApprovalProblem({ worktree, signal });
+					if (problem) {
+						throw new Error(`Refusing --approve: ${problem}. Nothing was started; run without approveProject.`);
+					}
+				}
 
 				const existingInWorktree = findRunningWorkerInWorktree(worktree.worktreePath);
 				if (existingInWorktree) {
@@ -873,18 +863,6 @@ export default function (pi: ExtensionAPI) {
 					throw new Error(`Worker "${existingWithSession.jobId}" is already running with sessionId "${sessionId}".`);
 				}
 
-				// Last check before spawning: it may remove Pi's package caches, so no running worker may use them.
-				const baseRef = params.baseRef?.trim() || DEFAULT_BASE_REF;
-				const approvalNotes: string[] = [];
-				if (approveProject) {
-					approvalNotes.push(...await checkProjectApproval({
-						worktreePath: worktree.worktreePath,
-						repoRoot: worktree.repoRoot,
-						baseRef,
-						source: "approveProject requested",
-						signal,
-					}));
-				}
 				const piArgs = ["-p", "--session-id", sessionId];
 				if (resolvedModel) piArgs.push("--model", resolvedModel);
 				if (thinking) piArgs.push("--thinking", thinking);
@@ -899,7 +877,6 @@ export default function (pi: ExtensionAPI) {
 					thinking,
 					tools,
 					approveProject,
-					baseRef,
 					sessionId,
 					worktreePath: worktree.worktreePath,
 					status: "running",
@@ -917,7 +894,6 @@ export default function (pi: ExtensionAPI) {
 					`Session: ${job.sessionId}`,
 					...(job.branch ? [`Branch: ${job.branch}`] : []),
 					`Worktree: ${job.worktreePath}${worktree.created ? " (created)" : " (reused)"}`,
-					...approvalNotes,
 					`Log: ${job.logFile}`,
 					"A worker-result message will wake up this session automatically when the worker finishes.",
 				];
@@ -968,11 +944,16 @@ export default function (pi: ExtensionAPI) {
 		],
 		parameters: ResumeWorkerParams,
 
-		async execute(_toolCallId, params, signal, _onUpdate, ctx) {
+		async execute(_toolCallId, params, _signal, _onUpdate, ctx) {
 			return withWorktreeLock(async () => {
 				const message = params.message.trim();
 				if (!message) {
 					throw new Error("message must not be empty.");
+				}
+				if (params.approveProject) {
+					throw new Error(
+						"Refusing --approve: a resumed worktree holds a worker's writes, and Pi would run them at startup. Nothing was started; resume without approveProject.",
+					);
 				}
 
 				const priorJob = params.jobId?.trim() ? jobs.get(params.jobId.trim()) : undefined;
@@ -1031,24 +1012,11 @@ export default function (pi: ExtensionAPI) {
 				const modelOverride = params.model?.trim() || undefined;
 				const thinking = params.thinking;
 				const tools = priorJob?.tools;
-				const approveProject = params.approveProject ?? priorJob?.approveProject ?? false;
-				const baseRef = priorJob?.baseRef ?? DEFAULT_BASE_REF;
-				const approvalNotes: string[] = [];
-				if (approveProject) {
-					approvalNotes.push(...await checkProjectApproval({
-						worktreePath,
-						repoRoot: await findRepoRoot(ctx.cwd, signal),
-						baseRef,
-						source: params.approveProject === undefined ? `approveProject inherited from ${priorJob?.jobId}` : "approveProject requested",
-						signal,
-					}));
-				}
 				// Passing the file (not the ID) means Pi opens it directly and never prompts on stdin.
 				const piArgs = ["--session", sessionFile, "-p"];
 				if (modelOverride) piArgs.push("--model", modelOverride);
 				if (thinking) piArgs.push("--thinking", thinking);
 				if (tools) piArgs.push("--tools", tools);
-				if (approveProject) piArgs.push("--approve");
 
 				const job: WorkerJob = {
 					jobId,
@@ -1057,8 +1025,6 @@ export default function (pi: ExtensionAPI) {
 					model: modelOverride ?? priorJob?.model ?? "(session default)",
 					thinking: thinking ?? priorJob?.thinking,
 					tools,
-					approveProject,
-					baseRef,
 					sessionId,
 					sessionFile,
 					worktreePath,
@@ -1078,7 +1044,6 @@ export default function (pi: ExtensionAPI) {
 					`Model: ${job.model}${job.thinking ? ` (thinking: ${job.thinking})` : ""}`,
 					...(job.branch ? [`Branch: ${job.branch}`] : []),
 					`Worktree: ${job.worktreePath}`,
-					...approvalNotes,
 					`Log: ${job.logFile}`,
 					"A worker-result message will wake up this session automatically when the worker finishes.",
 				];

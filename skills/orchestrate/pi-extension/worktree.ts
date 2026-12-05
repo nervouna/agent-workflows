@@ -1,4 +1,3 @@
-import * as crypto from "node:crypto";
 import * as fs from "node:fs";
 import * as path from "node:path";
 import { LONG_TIMEOUT_MS, QUICK_TIMEOUT_MS } from "./commands.ts";
@@ -28,6 +27,8 @@ export interface EnsureWorktreeResult {
 	branch?: string;
 	repoRoot: string;
 	created: boolean;
+	// The base ref, when this call created the worktree on a new branch from it.
+	fromBase?: string;
 }
 
 export interface RemoveWorktreeOptions {
@@ -239,128 +240,44 @@ export async function ensureWorktree(options: EnsureWorktreeOptions): Promise<En
 		throw new Error(`Failed to ${action}: ${add.stderr || `exit ${add.code}`}. ${notes.join(" ")}`);
 	}
 
-	return { worktreePath: resolvedPath, branch, repoRoot, created: true };
+	return { worktreePath: resolvedPath, branch, repoRoot, created: true, fromBase: newBranch ? baseRef : undefined };
 }
 
-// Pi loads extensions, MCP servers, settings and skills from the worker's .pi and .agents/skills
-// (and .agents/skills from ancestor directories) only with project trust. --approve trusts whatever
-// is there when the worker starts, so it may only vouch for what the user trusted: the base ref's
-// copy. The files on disk are hashed and compared with the base commit's tree, so index flags
-// (assume-unchanged, skip-worktree), fsmonitor and clean filters cannot hide a change. Symlinks
-// are followed and their targets compared too; a target outside the worktree is refused. This holds
-// against files a worker writes; a worker that rewrites refs or the user's Pi config could bypass
-// any local check, and project trust is not a boundary against the agent itself (Pi's
-// docs/security.md).
-export const TRUST_GATED_PATHS = [".pi", ".agents/skills"];
-// Pi installs a project's declared packages here (each with its own "*" .gitignore). They are
-// caches of .pi/settings.json, which is compared, so they are removed rather than compared.
-export const PI_PACKAGE_CACHES = [".pi/npm", ".pi/git"];
-
-export interface ProjectResourceCheck {
-	changed: string[];
-	packageCaches: string[];
-}
-
-async function gitOrThrow(args: string[], cwd: string, signal?: AbortSignal): Promise<string> {
-	const result = await runGit(["--no-replace-objects", ...args], cwd, signal);
-	if (result.code !== 0) throw new Error(`git ${args[0]} failed in ${cwd}: ${result.stderr || `exit ${result.code}`}`);
-	return result.stdout;
-}
-
-export async function unapprovedProjectResources(options: {
-	worktreePath: string;
-	repoRoot: string;
-	baseRef?: string;
+// --approve trusts whatever Pi finds when the worker starts, and with project trust Pi runs code
+// that can reach any file in the worktree: extensions import repository modules, .pi/mcp.json
+// starts repository scripts, settings name local packages. No comparison of a few folders bounds
+// that, so --approve may only vouch for a checkout nobody has written to: a worktree this call
+// just created, on a new branch from the default branch. Pi also loads .agents/skills from
+// ancestor directories; those the main checkout shares were trusted with it, the worktree parent
+// was not. A worker that rewrites refs, git hooks or the user's Pi config can get around any local
+// check; project trust is not a boundary against the agent itself (Pi's docs/security.md).
+export async function projectApprovalProblem(options: {
+	worktree: EnsureWorktreeResult;
 	signal?: AbortSignal;
-}): Promise<ProjectResourceCheck> {
-	const { worktreePath, signal } = options;
-	const baseRef = options.baseRef?.trim() || DEFAULT_BASE_REF;
-	const base = await runGit(["--no-replace-objects", "merge-base", "HEAD", baseRef], worktreePath, signal);
-	if (base.code !== 0 || !base.stdout) {
-		throw new Error(`Cannot compare ${worktreePath} with "${baseRef}": ${base.stderr || "no merge base"}.`);
+}): Promise<string | undefined> {
+	const { worktree, signal } = options;
+	if (!worktree.created || !worktree.fromBase) {
+		return `${worktree.worktreePath} ${worktree.created ? "is on an existing branch" : "already existed"}, so a worker may have written to it`;
 	}
-	const format = (await runGit(["rev-parse", "--show-object-format"], worktreePath, signal)).stdout || "sha1";
-	const expected = new Map<string, { kind: string; oid: string }>();
-	const objectId = (bytes: Buffer) =>
-		crypto.createHash(format).update(`blob ${bytes.length}\0`).update(bytes).digest("hex");
-	const actual = new Map<string, { kind: string; oid: string }>();
-	const packageCaches: string[] = [];
-	const outside: string[] = [];
-	const root = canonicalizePath(worktreePath);
-	const scanned: string[] = [];
-	const covered = (rel: string) => scanned.some((prefix) => rel === prefix || rel.startsWith(`${prefix}/`));
-	const queue = [...TRUST_GATED_PATHS];
-	const walk = (rel: string) => {
-		const abs = path.join(root, rel);
-		let stat: fs.Stats;
-		try {
-			stat = fs.lstatSync(abs);
-		} catch {
-			return;
-		}
-		if (stat.isSymbolicLink()) {
-			actual.set(rel, { kind: "link", oid: objectId(fs.readlinkSync(abs, { encoding: "buffer" })) });
-			// Pi reads the target, so the target is compared too, wherever in the worktree it is.
-			let target: string;
-			try {
-				target = fs.realpathSync(abs);
-			} catch {
-				return; // dangling: Pi reads nothing through it
-			}
-			const relTarget = path.relative(root, target);
-			if (!relTarget || relTarget.startsWith("..") || path.isAbsolute(relTarget)) {
-				outside.push(`${rel} -> ${target} (outside what the base ref can vouch for)`);
-			} else {
-				queue.push(relTarget.split(path.sep).join("/"));
-			}
-		} else if (stat.isDirectory()) {
-			if (PI_PACKAGE_CACHES.includes(rel) && ![...expected.keys()].some((key) => key.startsWith(`${rel}/`))) {
-				packageCaches.push(rel);
-				return;
-			}
-			for (const name of fs.readdirSync(abs).sort()) walk(path.posix.join(rel, name));
-		} else if (stat.isFile()) {
-			actual.set(rel, { kind: "file", oid: objectId(fs.readFileSync(abs)) });
-		} else {
-			actual.set(rel, { kind: "special", oid: "" });
-		}
-	};
-	while (queue.length) {
-		const batch = [...new Set(queue.splice(0))].filter((rel) => !covered(rel));
-		if (!batch.length) continue;
-		const pathspecs = batch.map((rel) => `:(literal)${rel}`);
-		const tree = await gitOrThrow(["ls-tree", "-r", "-z", "--full-tree", base.stdout, "--", ...pathspecs], worktreePath, signal);
-		for (const record of tree.split("\0")) {
-			const tab = record.indexOf("\t");
-			if (tab < 0) continue;
-			const [mode, type, oid] = record.slice(0, tab).split(" ");
-			const kind = type !== "blob" ? type : mode === "120000" ? "link" : "file";
-			expected.set(record.slice(tab + 1), { kind, oid });
-		}
-		scanned.push(...batch);
-		for (const rel of batch) walk(rel);
+	const head = await runGit(["symbolic-ref", "--short", "refs/remotes/origin/HEAD"], worktree.repoRoot, signal);
+	const defaultRef = head.code === 0 && head.stdout ? head.stdout : DEFAULT_BASE_REF;
+	const commit = async (ref: string) =>
+		(await runGit(["--no-replace-objects", "rev-parse", "--verify", "--quiet", `${ref}^{commit}`], worktree.repoRoot, signal)).stdout;
+	const [base, trusted] = await Promise.all([commit(worktree.fromBase), commit(defaultRef)]);
+	if (!base || base !== trusted) {
+		return `it was created from ${worktree.fromBase}, not from ${defaultRef}, the copy the user trusted`;
 	}
-
-	const changed = new Set<string>();
-	for (const [rel, want] of expected) {
-		const have = actual.get(rel);
-		if (!have || have.kind !== want.kind || have.oid !== want.oid) changed.add(rel);
-	}
-	for (const rel of actual.keys()) if (!expected.has(rel)) changed.add(rel);
-	for (const link of outside) changed.add(link);
-
-	// Ancestors the main checkout shares were trusted along with it; the worktree parent was not.
 	const repoAncestors = new Set<string>();
-	for (let dir = canonicalizePath(options.repoRoot); ; dir = path.dirname(dir)) {
+	for (let dir = canonicalizePath(worktree.repoRoot); ; dir = path.dirname(dir)) {
 		repoAncestors.add(dir);
 		if (path.dirname(dir) === dir) break;
 	}
-	for (let dir = path.dirname(canonicalizePath(worktreePath)); !repoAncestors.has(dir); dir = path.dirname(dir)) {
+	for (let dir = path.dirname(canonicalizePath(worktree.worktreePath)); !repoAncestors.has(dir); dir = path.dirname(dir)) {
 		const skills = path.join(dir, ".agents", "skills");
-		if (fs.existsSync(skills)) changed.add(skills);
+		if (fs.existsSync(skills)) return `Pi would also load ${skills}, which the main checkout does not share`;
 		if (path.dirname(dir) === dir) break;
 	}
-	return { changed: [...changed].sort(), packageCaches };
+	return undefined;
 }
 
 export async function removeWorktree(options: RemoveWorktreeOptions): Promise<{ worktreePath: string; branch?: string }> {

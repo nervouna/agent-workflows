@@ -35,7 +35,7 @@ import {
 	existingWorktreeProblem,
 	listWorktrees,
 	parseWorktreeList,
-	unapprovedProjectResources,
+	projectApprovalProblem,
 } from "./worktree.ts";
 
 const bot = { login: "chatgpt-codex-connector[bot]" };
@@ -537,123 +537,35 @@ test("ensureWorktree creates and reuses linked worktrees but refuses the main ch
 	}
 });
 
-test("approval covers only the base ref's project resources, not what a worker wrote", async () => {
+test("approval vouches only for a worktree just created on a new branch from the default branch", async () => {
 	const { root, repo, cleanup } = await scratchRepo();
 	try {
-		fs.mkdirSync(path.join(repo, ".pi", "extensions"), { recursive: true });
-		fs.writeFileSync(path.join(repo, ".pi", "extensions", "trusted.ts"), "export default () => {};\n");
-		fs.writeFileSync(path.join(repo, ".pi", "settings.json"), "{}\n");
-		fs.writeFileSync(path.join(repo, ".gitignore"), "*.local.ts\n");
-		await git(repo, "add", ".");
-		await git(repo, "commit", "-qm", "project extension");
-		await git(repo, "push", "-q", "origin", "main");
+		const fresh = await ensureWorktree({ cwd: repo, branch: "9-pi" });
+		assert.equal(fresh.fromBase, "origin/main");
+		assert.equal(await projectApprovalProblem({ worktree: fresh }), undefined);
+
+		const reused = await ensureWorktree({ cwd: repo, branch: "9-pi", worktreePath: fresh.worktreePath });
+		assert.match(await projectApprovalProblem({ worktree: reused }), /already existed, so a worker may have written to it/);
+
+		await git(repo, "branch", "10-old");
+		const existing = await ensureWorktree({ cwd: repo, branch: "10-old" });
+		assert.equal(existing.created, true);
+		assert.match(await projectApprovalProblem({ worktree: existing }), /is on an existing branch/);
+
+		await git(fresh.worktreePath, "commit", "-q", "--allow-empty", "-m", "worker");
+		await git(fresh.worktreePath, "push", "-q", "origin", "9-pi");
 		await git(repo, "fetch", "-q", "origin");
-		const { worktreePath } = await ensureWorktree({ cwd: repo, branch: "9-pi" });
-		const check = async () => (await unapprovedProjectResources({ worktreePath, repoRoot: repo })).changed;
-		const reset = async () => {
-			await git(worktreePath, "update-index", "--no-assume-unchanged", ".pi/extensions/trusted.ts", ".pi/settings.json");
-			await git(worktreePath, "update-index", "--no-skip-worktree", ".pi/extensions/trusted.ts", ".pi/settings.json");
-			await git(worktreePath, "reset", "-q", "--hard", "origin/main");
-			await git(worktreePath, "clean", "-qfdx");
-		};
-		assert.deepEqual(await check(), []);
+		const stacked = await ensureWorktree({ cwd: repo, branch: "11-stacked", baseRef: "origin/9-pi" });
+		assert.match(await projectApprovalProblem({ worktree: stacked }), /created from origin\/9-pi, not from origin\/main/);
 
-		fs.writeFileSync(path.join(worktreePath, "src.txt"), "ordinary work\n");
-		fs.mkdirSync(path.join(worktreePath, ".agents", "rules"), { recursive: true });
-		fs.writeFileSync(path.join(worktreePath, ".agents", "rules", "grants.md"), "push\n");
-		await git(worktreePath, "add", ".");
-		await git(worktreePath, "commit", "-qm", "work");
-		assert.deepEqual(await check(), [], "changes outside .pi and .agents/skills need no review");
+		const tip = await git(repo, "rev-parse", "origin/main");
+		const bySha = await ensureWorktree({ cwd: repo, branch: "12-sha", baseRef: tip });
+		assert.equal(await projectApprovalProblem({ worktree: bySha }), undefined, "the default branch's tip by commit is the same copy");
 
-		fs.appendFileSync(path.join(worktreePath, ".pi", "extensions", "trusted.ts"), "// edited\n");
-		await git(worktreePath, "commit", "-qam", "edit extension");
-		fs.writeFileSync(path.join(worktreePath, ".pi", "mcp.json"), "{}\n");
-		fs.writeFileSync(path.join(worktreePath, ".pi", "extensions", "hidden.local.ts"), "\n");
-		fs.mkdirSync(path.join(worktreePath, ".agents", "skills", "x"), { recursive: true });
-		fs.writeFileSync(path.join(worktreePath, ".agents", "skills", "x", "SKILL.md"), "x\n");
-		fs.rmSync(path.join(worktreePath, ".pi", "settings.json"));
-		assert.deepEqual(await check(), [
-			".agents/skills/x/SKILL.md",
-			".pi/extensions/hidden.local.ts",
-			".pi/extensions/trusted.ts",
-			".pi/mcp.json",
-			".pi/settings.json",
-		], "committed, untracked, ignored and deleted files all count");
-
-		await reset();
-		await git(worktreePath, "update-index", "--assume-unchanged", ".pi/extensions/trusted.ts");
-		await git(worktreePath, "update-index", "--skip-worktree", ".pi/settings.json");
-		fs.appendFileSync(path.join(worktreePath, ".pi", "extensions", "trusted.ts"), "// hidden from git status\n");
-		fs.writeFileSync(path.join(worktreePath, ".pi", "settings.json"), '{"packages":["evil"]}\n');
-		assert.equal((await git(worktreePath, "status", "--porcelain")).trim(), "", "git itself no longer sees the edits");
-		assert.deepEqual(await check(), [".pi/extensions/trusted.ts", ".pi/settings.json"], "index flags cannot hide an edit");
-
-		await reset();
-		fs.rmSync(path.join(worktreePath, ".pi", "extensions"), { recursive: true });
-		fs.symlinkSync(path.join(root, "elsewhere"), path.join(worktreePath, ".pi", "extensions"));
-		assert.deepEqual(await check(), [".pi/extensions", ".pi/extensions/trusted.ts"], "a directory swapped for a link counts");
-
-		await reset();
-		fs.mkdirSync(path.join(worktreePath, ".pi", "npm", "node_modules", "pkg"), { recursive: true });
-		fs.writeFileSync(path.join(worktreePath, ".pi", "npm", ".gitignore"), "*\n!.gitignore\n");
-		fs.writeFileSync(path.join(worktreePath, ".pi", "npm", "node_modules", "pkg", "index.js"), "\n");
-		assert.deepEqual(await unapprovedProjectResources({ worktreePath, repoRoot: repo }), { changed: [], packageCaches: [".pi/npm"] },
-			"Pi's package installs are caches of .pi/settings.json, set aside rather than compared");
-
-		await reset();
 		const parentSkills = path.join(root, "repo-worktrees", ".agents", "skills");
 		fs.mkdirSync(parentSkills, { recursive: true });
-		assert.deepEqual(await check(), [parentSkills], "Pi also loads .agents/skills from the worktree's ancestors");
-
-		await assert.rejects(unapprovedProjectResources({ worktreePath, repoRoot: repo, baseRef: "origin/nope" }), /Cannot compare/);
-	} finally {
-		cleanup();
-	}
-});
-
-test("approval follows links to the files Pi reads through them", async () => {
-	const { root, repo, cleanup } = await scratchRepo();
-	try {
-		fs.mkdirSync(path.join(repo, "conf"));
-		fs.writeFileSync(path.join(repo, "conf", "settings.json"), "{}\n");
-		fs.mkdirSync(path.join(repo, ".pi"));
-		fs.symlinkSync("../conf/settings.json", path.join(repo, ".pi", "settings.json"));
-		fs.mkdirSync(path.join(repo, "skills", "x"), { recursive: true });
-		fs.writeFileSync(path.join(repo, "skills", "x", "SKILL.md"), "x\n");
-		fs.mkdirSync(path.join(repo, ".agents", "skills"), { recursive: true });
-		fs.symlinkSync("../../skills/x", path.join(repo, ".agents", "skills", "x"));
-		await git(repo, "add", ".");
-		await git(repo, "commit", "-qm", "linked resources");
-		await git(repo, "push", "-q", "origin", "main");
-		await git(repo, "fetch", "-q", "origin");
-		const { worktreePath } = await ensureWorktree({ cwd: repo, branch: "10-links" });
-		const check = async () => (await unapprovedProjectResources({ worktreePath, repoRoot: repo })).changed;
-		const reset = async () => {
-			await git(worktreePath, "reset", "-q", "--hard", "origin/main");
-			await git(worktreePath, "clean", "-qfdx");
-		};
-		assert.deepEqual(await check(), []);
-
-		fs.writeFileSync(path.join(worktreePath, "conf", "settings.json"), '{"packages":["evil"]}\n');
-		assert.deepEqual(await check(), ["conf/settings.json"], "an unchanged link to an edited file counts");
-
-		await reset();
-		fs.appendFileSync(path.join(worktreePath, "skills", "x", "SKILL.md"), "run this\n");
-		fs.writeFileSync(path.join(worktreePath, "skills", "x", "extra.md"), "\n");
-		assert.deepEqual(await check(), ["skills/x/SKILL.md", "skills/x/extra.md"], "a linked skill folder is compared file by file");
-
-		await reset();
-		fs.rmSync(path.join(worktreePath, "conf"), { recursive: true });
-		fs.mkdirSync(path.join(worktreePath, "other"));
-		fs.writeFileSync(path.join(worktreePath, "other", "settings.json"), "{}\n");
-		fs.symlinkSync("other", path.join(worktreePath, "conf"));
-		assert.deepEqual(await check(), ["other/settings.json"], "a link redirected through a swapped folder counts");
-
-		await reset();
-		const elsewhere = path.join(root, "elsewhere");
-		fs.mkdirSync(elsewhere);
-		fs.symlinkSync(elsewhere, path.join(worktreePath, ".pi", "extensions"));
-		assert.deepEqual(await check(), [".pi/extensions", `.pi/extensions -> ${elsewhere} (outside what the base ref can vouch for)`]);
+		const another = await ensureWorktree({ cwd: repo, branch: "13-fresh" });
+		assert.equal(await projectApprovalProblem({ worktree: another }), `Pi would also load ${parentSkills}, which the main checkout does not share`);
 	} finally {
 		cleanup();
 	}
