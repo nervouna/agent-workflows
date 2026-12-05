@@ -1,11 +1,11 @@
 ---
 name: agent-guard
-description: One pre-command guard that Claude Code, Codex and Antigravity run from their PreToolUse hooks, so agents cannot leave disk clutter behind whatever rules they were given. It refuses xcodebuild in a git worktree without -derivedDataPath, `simctl create`/`clone`, backup copies of config files (.bak, .orig, .backup, before-*, pre-*), and simulator test runs outside `simq run`, and each refusal says what to run instead. Starts in observe mode (log, block nothing). Use when the agent-guard hook refuses a command, when installing or switching its hooks or modes, when reading what it logged, or when the user asks 磁盘卫生、拦截 agent 乱建模拟器/DerivedData/备份文件、agent-guard 观察模式/强制模式. Not a cleanup tool; it deletes nothing.
+description: One pre-command guard that Claude Code, Codex and Antigravity run from their PreToolUse hooks (Pi through an extension), so agents cannot leave disk clutter behind whatever rules they were given. It refuses xcodebuild in a git worktree without -derivedDataPath, `simctl create`/`clone`, backup copies of config files (.bak, .orig, .backup, before-*, pre-*), and simulator test runs outside `simq run`, and each refusal says what to run instead. Starts in observe mode (log, block nothing). Use when the agent-guard hook refuses a command, when installing or switching its hooks or modes, when reading what it logged, or when the user asks 磁盘卫生、拦截 agent 乱建模拟器/DerivedData/备份文件、agent-guard 观察模式/强制模式. Not a cleanup tool; it deletes nothing.
 ---
 
 # agent-guard: refuse disk clutter before it is made
 
-Agents running in parallel leave things behind: a DerivedData folder per worktree that outlives the worktree, simulators made for one session, `settings.json.bak` next to every config they touched. Written rules do not stop them, so agent-guard checks each shell command in the agents' PreToolUse hooks and refuses these before they run. It only prevents; reclaiming what is already on disk is a separate job.
+Agents running in parallel leave things behind: a DerivedData folder per worktree that outlives the worktree, simulators made for one session, `settings.json.bak` next to every config they touched. Written rules do not stop them, so agent-guard checks each shell command in the agents' PreToolUse hooks (for Pi, in an extension) and refuses these before they run. It only prevents; reclaiming what is already on disk is a separate job.
 
 Command: `bin/agent-guard` in the folder of this file, called by its full path (written `agent-guard` below). It needs only Python 3.9 or later (macOS's `/usr/bin/python3` will do) and `git`.
 
@@ -52,20 +52,21 @@ A bug in the guard never blocks a command: on any error it lets the command thro
    npx skills add nervouna/agent-workflows --skill agent-guard --skill simq -g -a claude-code -a codex
    ```
 
-2. Register the hooks. `agent-guard install` shows what it would write to each agent's global config, as new files or diffs; nothing is written until you add `--apply`. Limit it with `--agent claude,codex,agy`. Run it from the installed copy, not a git checkout.
+2. Register the hooks. `agent-guard install` shows what it would write to each agent's global config, as new files or diffs; nothing is written until you add `--apply`. Limit it with `--agent claude,codex,agy,pi`. Run it from the installed copy, not a git checkout.
 
    | Agent | Where | Hook |
    | --- | --- | --- |
    | Claude Code | `$CLAUDE_CONFIG_DIR/settings.json` (default `~/.claude`) | `PreToolUse`, matcher `Bash`: `agent-guard hook --agent claude`; refuses with exit 2 and the reason on stderr |
    | Codex | `$CODEX_HOME/hooks.json` (default `~/.codex`) | `PreToolUse`, matcher `^Bash$`: `agent-guard hook --agent codex`; same payload and refusal as Claude Code |
    | Antigravity (app and `agy` CLI) | plugin `~/.gemini/config/plugins/agent-guard/` (`plugin.json`, `hooks.json`) | `PreToolUse`, matcher `run_command`: `agent-guard hook --agent agy`; refuses with `{"decision": "deny", "reason": …}` on stdout, and prints nothing for commands it lets through |
+   | Pi | `packages` in `$PI_CODING_AGENT_DIR/settings.json` (default `~/.pi/agent`): the skill's `pi-extension` folder | Pi has no command hooks: the extension's `tool_call` handler sends each `bash` call to `agent-guard hook --agent pi` in Claude Code's shape and blocks it when the guard exits 2 |
 
    Codex runs a new or changed hook only after the user trusts it: `/hooks` in the CLI, or Review hooks in the app.
 
 3. Fill in the `simulators` file, then try one harmless command per agent (for example `xcrun simctl create probe X Y`, which fails on its own) and check that `agent-guard log` shows it. To see a refusal, switch that rule to `enforce` for the try and back afterwards.
 
-To remove it, delete the hook entries from `settings.json` and `hooks.json` and the plugin folder.
+To remove it, delete the hook entries from Claude Code's `settings.json` and Codex's `hooks.json`, the Antigravity plugin folder, and the `packages` entry in Pi's `settings.json`.
 
 ## Tests
 
-`tests/test-guard.sh` (needs `git` and `jq`) builds a repository with a worktree, a fake home folder and made-up simulators in a temporary folder, and checks what each rule refuses and lets through, the three agents' hook formats, the modes and the log.
+`tests/test-guard.sh` (needs `git` and `jq`) builds a repository with a worktree, a fake home folder and made-up simulators in a temporary folder, and checks what each rule refuses and lets through, the agents' hook formats, the modes and the log. The Pi extension needs Pi itself to try.

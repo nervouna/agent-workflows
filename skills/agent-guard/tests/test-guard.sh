@@ -181,6 +181,8 @@ fi
 
 # The three agents' formats.
 check block "$WT" "xcodebuild build -scheme A" codex
+check block "$WT" "xcodebuild build -scheme A" pi
+check allow "$WT" "ls -la" pi
 check block "$HOME" "xcrun simctl create t X Y" agy
 check allow "$HOME" "ls -la" agy
 says "agent-guard: refused \`simctl create\`" "$HOME" "xcrun simctl create t X Y" agy

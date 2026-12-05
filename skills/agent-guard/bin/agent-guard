@@ -1,16 +1,17 @@
 #!/usr/bin/env python3
 """agent-guard: one pre-command check that Claude Code, Codex and Antigravity call from their
-PreToolUse hooks, so agents cannot leave disk clutter behind whatever rules they were given.
+PreToolUse hooks (and Pi from the extension in pi-extension/), so agents cannot leave disk clutter
+behind whatever rules they were given.
 
-  agent-guard hook --agent claude|codex|agy
-      PreToolUse hook body: the agent's hook JSON on stdin.
+  agent-guard hook --agent claude|codex|agy|pi
+      PreToolUse hook body: the agent's hook JSON on stdin (Pi's extension sends Claude Code's shape).
   agent-guard check [--cwd DIR] COMMAND
       Print what the guard finds in COMMAND and what each rule's mode would do with it.
   agent-guard mode [observe|enforce|off] [--rule RULE]
       Show the mode of each rule, or set it (for one rule, or the default for all).
   agent-guard log [-n N]
       Show the last N findings (default 50).
-  agent-guard install [--agent claude,codex,agy] [--apply]
+  agent-guard install [--agent claude,codex,agy,pi] [--apply]
       Show what registering the hook in each agent's global config would write; --apply writes it.
 
 Rules:
@@ -813,7 +814,7 @@ def cmd_log(args):
 
 # --- install -------------------------------------------------------------------------------
 
-AGENTS = ["claude", "codex", "agy"]
+AGENTS = ["claude", "codex", "agy", "pi"]
 HOOK_TIMEOUT = 10
 
 
@@ -867,6 +868,22 @@ def plan_agy():
     return [(os.path.join(root, "plugin.json"), {"name": "agent-guard"}), (os.path.join(root, "hooks.json"), hooks)]
 
 
+def plan_pi():
+    """Pi loads extensions from packages listed in its settings.json; relative paths resolve from that file."""
+    base = os.environ.get("PI_CODING_AGENT_DIR") or os.path.join(HOME, ".pi", "agent")
+    path = os.path.join(base, "settings.json")
+    installed = os.path.join(HOME, ".agents", "skills", "agent-guard", "pi-extension")
+    ext = installed if os.path.isdir(installed) else os.path.join(os.path.dirname(os.path.abspath(sys.argv[0])),
+                                                                   "..", "pi-extension")
+    data = load_json(path, {})
+    packages = data.setdefault("packages", [])
+    if any("agent-guard" in (p if isinstance(p, str) else json.dumps(p)) for p in packages):
+        return path, None
+    ext = os.path.normpath(ext)
+    packages.append(os.path.relpath(ext, os.path.realpath(base)) if ext.startswith(HOME + os.sep) else ext)
+    return path, data
+
+
 def load_json(path, default):
     try:
         with open(path) as f:
@@ -910,6 +927,12 @@ def cmd_install(args):
                          "Review hooks in the app.")
     if "agy" in agents:
         writes.extend((path, dump_json(data)) for path, data in plan_agy())
+    if "pi" in agents:
+        path, data = plan_pi()
+        if data is None:
+            notes.append("Pi: %s already loads agent-guard." % path)
+        else:
+            writes.append((path, dump_json(data)))
     if not os.path.exists(CONFIG_FILE):
         writes.append((CONFIG_FILE, "# agent-guard modes: observe, enforce or off; mode.<rule>=... for one rule\n"
                                     "mode=observe\n"))
@@ -944,11 +967,11 @@ def cmd_install(args):
 
 
 USAGE = """usage:
-  agent-guard hook --agent claude|codex|agy   PreToolUse hook body: hook JSON on stdin
+  agent-guard hook --agent claude|codex|agy|pi   PreToolUse hook body: hook JSON on stdin
   agent-guard check [--cwd DIR] COMMAND       what the guard finds in COMMAND
   agent-guard mode [observe|enforce|off] [--rule RULE]
   agent-guard log [-n N]
-  agent-guard install [--agent claude,codex,agy] [--apply]
+  agent-guard install [--agent claude,codex,agy,pi] [--apply]
 rules: %s
 config: %s
 simulators: %s
