@@ -241,6 +241,48 @@ export async function ensureWorktree(options: EnsureWorktreeOptions): Promise<En
 	return { worktreePath: resolvedPath, branch, repoRoot, created: true };
 }
 
+// Pi loads extensions, MCP servers, settings and skills from the worker's .pi and .agents (and
+// .agents/skills from ancestor directories) only with project trust. --approve trusts whatever is
+// there when the worker starts, so it may only vouch for what the user trusted: the base ref's
+// copy. Anything a worker wrote since (committed, staged, untracked or ignored) is listed here.
+export const TRUST_GATED_DIRS = [".pi", ".agents"];
+
+export async function unapprovedProjectResources(options: {
+	worktreePath: string;
+	repoRoot: string;
+	baseRef?: string;
+	signal?: AbortSignal;
+}): Promise<string[]> {
+	const { worktreePath, signal } = options;
+	const baseRef = options.baseRef?.trim() || DEFAULT_BASE_REF;
+	const base = await runGit(["merge-base", "HEAD", baseRef], worktreePath, signal);
+	if (base.code !== 0 || !base.stdout) {
+		throw new Error(`Cannot compare ${worktreePath} with "${baseRef}": ${base.stderr || "no merge base"}.`);
+	}
+	const changed = new Set<string>();
+	const lists = [
+		["diff", "--name-only", "--no-renames", "--relative", base.stdout, "--", ...TRUST_GATED_DIRS],
+		["ls-files", "--others", "--", ...TRUST_GATED_DIRS],
+	];
+	for (const args of lists) {
+		const result = await runGit(args, worktreePath, signal);
+		if (result.code !== 0) throw new Error(`git ${args[0]} failed in ${worktreePath}: ${result.stderr || `exit ${result.code}`}`);
+		for (const line of result.stdout.split("\n")) if (line) changed.add(line);
+	}
+	// Ancestors the main checkout shares were trusted along with it; the worktree parent was not.
+	const repoAncestors = new Set<string>();
+	for (let dir = canonicalizePath(options.repoRoot); ; dir = path.dirname(dir)) {
+		repoAncestors.add(dir);
+		if (path.dirname(dir) === dir) break;
+	}
+	for (let dir = path.dirname(canonicalizePath(worktreePath)); !repoAncestors.has(dir); dir = path.dirname(dir)) {
+		const skills = path.join(dir, ".agents", "skills");
+		if (fs.existsSync(skills)) changed.add(skills);
+		if (path.dirname(dir) === dir) break;
+	}
+	return [...changed].sort();
+}
+
 export async function removeWorktree(options: RemoveWorktreeOptions): Promise<{ worktreePath: string; branch?: string }> {
 	const repoRoot = await findRepoRoot(options.cwd, options.signal);
 	const targetPath = canonicalizePath(path.resolve(options.cwd, stripLeadingAt(options.worktreePath)));

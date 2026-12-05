@@ -35,6 +35,7 @@ import {
 	existingWorktreeProblem,
 	listWorktrees,
 	parseWorktreeList,
+	unapprovedProjectResources,
 } from "./worktree.ts";
 
 const bot = { login: "chatgpt-codex-connector[bot]" };
@@ -531,6 +532,51 @@ test("ensureWorktree creates and reuses linked worktrees but refuses the main ch
 		await assert.rejects(ensureWorktree({ cwd: repo, worktreePath: created.worktreePath }), /locked \(initializing\)/);
 		const entries = await listWorktrees(repo);
 		assert.equal(entries.find((entry) => entry.path === created.worktreePath)?.locked, "initializing");
+	} finally {
+		cleanup();
+	}
+});
+
+test("approval covers only the base ref's project resources, not what a worker wrote", async () => {
+	const { root, repo, cleanup } = await scratchRepo();
+	try {
+		fs.mkdirSync(path.join(repo, ".pi", "extensions"), { recursive: true });
+		fs.writeFileSync(path.join(repo, ".pi", "extensions", "trusted.ts"), "export default () => {};\n");
+		fs.writeFileSync(path.join(repo, ".gitignore"), "*.local.ts\n");
+		await git(repo, "add", ".");
+		await git(repo, "commit", "-qm", "project extension");
+		await git(repo, "push", "-q", "origin", "main");
+		await git(repo, "fetch", "-q", "origin");
+		const { worktreePath } = await ensureWorktree({ cwd: repo, branch: "9-pi" });
+		const check = () => unapprovedProjectResources({ worktreePath, repoRoot: repo });
+		assert.deepEqual(await check(), []);
+
+		fs.writeFileSync(path.join(worktreePath, "src.txt"), "ordinary work\n");
+		await git(worktreePath, "add", ".");
+		await git(worktreePath, "commit", "-qm", "work");
+		assert.deepEqual(await check(), [], "changes outside .pi and .agents need no review");
+
+		fs.appendFileSync(path.join(worktreePath, ".pi", "extensions", "trusted.ts"), "// edited\n");
+		await git(worktreePath, "commit", "-qam", "edit extension");
+		fs.writeFileSync(path.join(worktreePath, ".pi", "mcp.json"), "{}\n");
+		fs.writeFileSync(path.join(worktreePath, ".pi", "extensions", "hidden.local.ts"), "\n");
+		fs.mkdirSync(path.join(worktreePath, ".agents", "skills", "x"), { recursive: true });
+		fs.writeFileSync(path.join(worktreePath, ".agents", "skills", "x", "SKILL.md"), "x\n");
+		assert.deepEqual(await check(), [
+			".agents/skills/x/SKILL.md",
+			".pi/extensions/hidden.local.ts",
+			".pi/extensions/trusted.ts",
+			".pi/mcp.json",
+		], "committed, untracked and ignored files all count");
+
+		await git(worktreePath, "reset", "-q", "--hard", "origin/main");
+		await git(worktreePath, "clean", "-qfdx");
+		assert.deepEqual(await check(), []);
+		const parentSkills = path.join(root, "repo-worktrees", ".agents", "skills");
+		fs.mkdirSync(parentSkills, { recursive: true });
+		assert.deepEqual(await check(), [parentSkills], "Pi also loads .agents/skills from the worktree's ancestors");
+
+		await assert.rejects(unapprovedProjectResources({ worktreePath, repoRoot: repo, baseRef: "origin/nope" }), /Cannot compare/);
 	} finally {
 		cleanup();
 	}
