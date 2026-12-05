@@ -14,6 +14,7 @@
 | [python-workflow](python-workflow/SKILL.md) | 统一 Python 解释器、依赖和测试流程 | 面向 macOS、mise 与 uv 的环境；具体 Python 版本及检查由项目决定 |
 | [repo-storefront](repo-storefront/SKILL.md) | 让公开 GitHub 仓库对陌生访客友好：审计社区文件和设置，经同意后重写 README 开头，补 SECURITY.md、CONTRIBUTING.md 和 issue 表单，截图并加背景，每个仓库交付一个 PR | 已登录的 `gh` 和 Git；截图需要 macOS（`winlist` 要 `swiftc`，iOS 截图要 Xcode 模拟器），终端渲染需要 Chrome 和网络，`frame-shot`、`contact-sheet` 需要 `uv`；生成横幅需要另有生图能力；推送、改设置、合并和发版都要逐项征得用户同意 |
 | [review-and-merge-branch](review-and-merge-branch/SKILL.md) | 独立审查已提交分支，并通过门禁后本地合并 | Git、独立审查子代理、项目检查工具和明确的本地合并授权；不隐含远端操作授权；按 Codex 的原生子代理和 `codex review` 编写 |
+| [simq](simq/SKILL.md) | Mac 上全机共用的 iOS 模拟器测试队列：默认同时最多两个，替每次运行启动并关闭模拟器，可选的 Claude Code hook 会拒绝不经队列的模拟器测试 | 只能在 macOS 上用：Xcode 命令行工具和 `/usr/bin/python3`；测试脚本需要 `jq`；hook 需要在 Claude Code 的 `settings.json` 里自行注册，其他 agent 用 `SIMQ_SESSION` 区分会话 |
 
 ## 安装
 

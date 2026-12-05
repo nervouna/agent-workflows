@@ -19,6 +19,7 @@ PUBLIC_SKILLS = {
     "python-workflow",
     "repo-storefront",
     "review-and-merge-branch",
+    "simq",
 }
 
 

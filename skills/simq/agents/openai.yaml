@@ -1,0 +1,6 @@
+interface:
+  display_name: "simq"
+  short_description: "Queue iOS simulator test runs on a shared Mac"
+  default_prompt: "Use $simq to run these simulator tests through the machine-wide queue on my own simulator, and tell me who holds the slots if it has to wait."
+policy:
+  allow_implicit_invocation: true
