@@ -1174,7 +1174,8 @@ def shell_words(text):
 
 
 HEREDOC = re.compile(r"(?<!<)<<(-?)[ \t]*\\?(['\"]?)([A-Za-z_][A-Za-z0-9_]*)\2")
-ABSOLUTE_PATH = re.compile(r"(?:~|\$\{?[A-Za-z_][A-Za-z0-9_]*(?::-[^}]*)?\}?)?/[^\s'\"`;|&<>(){}\[\],]+")
+# An absolute path, `~/` or `$VAR/` path that starts a word: not the `/CLAUDE.md` of `ios/CLAUDE.md`.
+ABSOLUTE_PATH = re.compile(r"(?<![^\s'\"`=(:,])(?:~|\$\{?[A-Za-z_][A-Za-z0-9_]*(?::-[^}]*)?\}?)?/[^\s'\"`;|&<>(){}\[\],]+")
 
 
 def split_heredocs(text):
@@ -1261,11 +1262,16 @@ def shell_leaks(text, repo, repo_prefixes, work_prefixes, cwd=None, depth=0):
             continue
         # Outside the copy every argument may name a file there, slash or not.
         any_argument = not is_command and not inside(cwd, repo_prefixes)
+        named = []
         for piece in re.split(r"[=,]", word):
             piece = piece.strip("'\"`")
             if piece and not piece.startswith("-") and (any_argument or path_like(piece)):
                 if path_leak(piece, cwd, repo_prefixes, work_prefixes)[1]:
-                    found.append(piece)
+                    named.append(piece)
+        if not named:
+            # Code passed as an argument (`node -e "..."`) can name an absolute path inside it.
+            named = [m for m in ABSOLUTE_PATH.findall(word) if path_leak(m, cwd, repo_prefixes, work_prefixes)[1]]
+        found.extend(named)
     return found, cwd
 
 
