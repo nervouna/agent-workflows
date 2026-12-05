@@ -236,6 +236,29 @@ class Transcripts(unittest.TestCase):
         self.assertEqual(audit["leaks"], ["/w/base/AGENTS.md"])
         self.assertEqual(audit["opened"], ["docs/a.md"])
 
+    def test_heredoc_bodies_and_unbalanced_quotes_are_not_paths(self):
+        repo, prefixes, work = "/w/runs/x/repo", ["/w/runs/x/repo"], ["/w"]
+
+        def leaks(command):
+            return cd.outside_paths(command, repo, prefixes, work)
+
+        script = "cd /w/runs/x/repo; python3 - <<'EOF'\n# the caller's run\ns = open('src/runs.ts').read()\ns = s.replace('../runs.ts', '../bots/store.ts')\nEOF\nnode --test"
+        self.assertEqual(leaks(script), [])
+        self.assertEqual(leaks("cat > fixtures/a.json <<EOF\n{\"id\": 1, \"title\": \"x\"}\nEOF"), [])
+        self.assertEqual(leaks("cd /w/runs/x/repo; echo it's done; cat notes.md"), [])
+        self.assertEqual(leaks("python3 - <<'EOF'\nprint(open('/w/base/AGENTS.md').read())\nEOF"), ["/w/base/AGENTS.md"])
+        self.assertEqual(leaks("cat <<<x\ncat ../../../base/AGENTS.md"), ["../../../base/AGENTS.md"])
+        self.assertEqual(leaks("cat <<<'../plan.json'"), ["../plan.json"])
+
+    def test_claude_code_shells_keep_their_directory_between_calls(self):
+        repo = "/w/runs/x/repo"
+        claude = {"reads": [], "writes": [], "searches": [], "skills": [], "cwd_persists": True,
+                  "shells": ["cd fixtures/api/events", "cd ../../..; cat README.md", "cd src/agent", "grep -n x ../runs.ts",
+                             "cd /tmp", "cat plan.json"]}
+        self.assertEqual(cd.audit_run(claude, Path(repo), {}, set(), Path("/w"))["leaks"], [])
+        codex = dict(claude, cwd_persists=False, shells=["cd src/agent", "grep -n x ../runs.ts"])
+        self.assertEqual(cd.audit_run(codex, Path(repo), {}, set(), Path("/w"))["leaks"], ["../runs.ts"])
+
     def test_place_never_writes_through_a_link(self):
         with tempfile.TemporaryDirectory() as tmp:
             tmp = Path(tmp)

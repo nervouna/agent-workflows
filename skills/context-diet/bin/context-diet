@@ -1031,6 +1031,8 @@ def parse_transcript(path):
         "input_tokens": 0,
         "output_tokens": 0,
         "recognized": False,
+        # Claude Code's Bash tool keeps a `cd` for the next call; a Codex command starts afresh.
+        "cwd_persists": False,
     }
     path = Path(path)
     if not path.is_file():
@@ -1051,6 +1053,7 @@ def parse_transcript(path):
         kind = event.get("type")
         if kind == "assistant" and isinstance(event.get("message"), dict):
             out["recognized"] = True
+            out["cwd_persists"] = True
             for block in event["message"].get("content") or []:
                 if isinstance(block, dict) and block.get("type") == "tool_use":
                     out["tool_calls"] += 1
@@ -1162,7 +1165,34 @@ def shell_words(text):
     try:
         return list(lex)
     except ValueError:
-        return text.split()
+        # Unbalanced quotes: split on whitespace, still keeping operators apart from words,
+        # so that `cd repo;` changes to `repo`.
+        return re.findall(r"[();<>|&]+|[^\s();<>|&]+", text)
+
+
+HEREDOC = re.compile(r"(?<!<)<<(-?)[ \t]*\\?(['\"]?)([A-Za-z_][A-Za-z0-9_]*)\2")
+ABSOLUTE_PATH = re.compile(r"(?:~|\$\{?[A-Za-z_][A-Za-z0-9_]*(?::-[^}]*)?\}?)?/[^\s'\"`;|&<>(){}\[\],]+")
+
+
+def split_heredocs(text):
+    """The command without its here-document bodies, and the bodies. A body is the data fed to
+    a command's input, not words of the command."""
+    lines = text.split("\n")
+    kept, bodies, i = [], [], 0
+    while i < len(lines):
+        line = lines[i]
+        kept.append(line)
+        i += 1
+        for strip_tabs, _, delimiter in HEREDOC.findall(line):
+            body = []
+            while i < len(lines):
+                end = lines[i].lstrip("\t") if strip_tabs else lines[i]
+                i += 1
+                if end == delimiter:
+                    break
+                body.append(lines[i - 1])
+            bodies.append("\n".join(body))
+    return "\n".join(kept), bodies
 
 
 def path_like(piece):
@@ -1188,9 +1218,21 @@ def path_leak(token, cwd, repo_prefixes, work_prefixes):
 
 def outside_paths(text, repo, repo_prefixes, work_prefixes, cwd=None, depth=0):
     """Leaking paths named in a shell command. Relative paths resolve against the directory the
-    command has `cd`-ed to, starting at the copy; inner scripts (`bash -c '...'`) are followed."""
+    command has `cd`-ed to, starting at `cwd` or the copy; inner scripts (`bash -c '...'`) are
+    followed."""
+    return shell_leaks(text, repo, repo_prefixes, work_prefixes, cwd, depth)[0]
+
+
+def shell_leaks(text, repo, repo_prefixes, work_prefixes, cwd=None, depth=0):
+    """(leaking paths, the directory the command ends in). A here-document body counts only for
+    the absolute paths it names: relative ones there are data, such as code being written."""
     found = []
     cwd = cwd or os.path.normpath(str(repo))
+    text, bodies = split_heredocs(text)
+    for body in bodies:
+        for match in ABSOLUTE_PATH.findall(body):
+            if path_leak(match, cwd, repo_prefixes, work_prefixes)[1]:
+                found.append(match)
     command_next, cd_next = True, False
     for word in shell_words(text):
         if word and set(word) <= SHELL_OPERATOR:
@@ -1209,7 +1251,7 @@ def outside_paths(text, repo, repo_prefixes, work_prefixes, cwd=None, depth=0):
             cd_next = True
             continue
         if depth < 3 and any(c.isspace() for c in word):
-            found.extend(outside_paths(word, repo, repo_prefixes, work_prefixes, cwd, depth + 1))
+            found.extend(shell_leaks(word, repo, repo_prefixes, work_prefixes, cwd, depth + 1)[0])
             continue
         # Outside the copy every argument may name a file there, slash or not.
         any_argument = not is_command and not inside(cwd, repo_prefixes)
@@ -1218,7 +1260,7 @@ def outside_paths(text, repo, repo_prefixes, work_prefixes, cwd=None, depth=0):
             if piece and not piece.startswith("-") and (any_argument or path_like(piece)):
                 if path_leak(piece, cwd, repo_prefixes, work_prefixes)[1]:
                     found.append(piece)
-    return found
+    return found, cwd
 
 
 def audit_run(parsed, repo, all_texts, present, work=None):
@@ -1250,8 +1292,12 @@ def audit_run(parsed, repo, all_texts, present, work=None):
     for path in parsed["reads"] + parsed["writes"] + parsed["searches"]:
         if path and path_leak(path, prefixes[0], prefixes, work_prefixes)[1]:
             leaks.append(path)
+    cwd = None
     for command in parsed["shells"]:
-        leaks.extend(outside_paths(command, repo, prefixes, work_prefixes))
+        found, end = shell_leaks(command, repo, prefixes, work_prefixes, cwd)
+        leaks.extend(found)
+        # Claude Code keeps the directory a command ends in, if it is inside the working folder.
+        cwd = end if parsed.get("cwd_persists") and inside(end, prefixes) else None
     return {
         "opened": sorted(opened),
         "missing": sorted(missing),
