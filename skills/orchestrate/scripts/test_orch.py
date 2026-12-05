@@ -842,16 +842,20 @@ class ClaudeCodeUsageTest(unittest.TestCase):
     def test_a_fork_named_with_its_parent_counts_the_copied_records_once(self):
         parent = [
             *claude_turn("m1", "2026-11-30T00:00:00Z", "claude-opus-x", (1, 100, 0, 5), [{"type": "text"}]),
-            *claude_turn("m2", "2026-11-30T01:00:00Z", "claude-opus-x", (1, 200, 0, 5), [{"type": "tool_use", "id": "t1"}]),
+            *claude_turn("m2", "2026-11-30T01:00:00Z", "claude-opus-x", (1, 200, 0, 5),
+                         [{"type": "text"}, {"type": "tool_use", "id": "t1"}]),
         ]
         own = [dict(record, sessionId="s-fork") for record in
                claude_turn("f1", "2026-11-30T02:00:00Z", "claude-opus-x", (1, 300, 0, 5), [{"type": "tool_use", "id": "t2"}])]
         self.write(os.path.join(self.project, "s-main.jsonl"), parent)
-        self.write(os.path.join(self.project, "s-fork.jsonl"), parent + own)
+        # Forked between the two records of response m2.
+        self.write(os.path.join(self.project, "s-fork.jsonl"), parent[:-1] + own)
 
         both = self.summary("--since", "2026-11-30T00:30:00Z", "s-main", "s-fork")
         self.assertEqual([c["total_tokens"] for c in both["conversations"]], [206, 306])
         self.assertEqual((both["aggregate"]["turns"], both["aggregate"]["tool_calls"]), (2, 2))
+        fork_first = self.summary("--since", "2026-11-30T00:30:00Z", "s-fork", "s-main")["aggregate"]
+        self.assertEqual((fork_first["total_tokens"], fork_first["turns"], fork_first["tool_calls"]), (512, 2, 2))
         # Named alone, a fork still counts what it copied, as the session that went on.
         self.assertEqual(self.summary("--since", "2026-11-30T00:30:00Z", "s-fork")["aggregate"]["total_tokens"], 512)
 
