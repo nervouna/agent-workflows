@@ -24,6 +24,9 @@ dev = [
 line-length = 100
 target-version = "py312"
 src = ["src", "tests"]
+# Skill scripts run on the user's own interpreter (macOS ships Python 3.9) and keep
+# their source style; each skill documents and runs its own tests.
+extend-exclude = ["skills"]
 
 [tool.ruff.lint]
 select = ["E", "F", "I", "UP", "B", "SIM"]
@@ -31,3 +34,6 @@ select = ["E", "F", "I", "UP", "B", "SIM"]
 [tool.ruff.format]
 quote-style = "double"
 indent-style = "space"
+
+[tool.pytest.ini_options]
+testpaths = ["tests"]
