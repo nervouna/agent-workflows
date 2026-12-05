@@ -1,6 +1,6 @@
 ---
 name: maintain-codex-agents
-description: Use when editing ~/.codex/AGENTS.md from the agent-workflows repository, deciding whether user-level Codex guidance belongs in AGENTS.md or a reusable skill, compressing global instructions, or deploying repository-managed personal skills into ~/.agents/skills.
+description: Use when editing ~/.codex/AGENTS.md from the agent-workflows repository, deciding whether user-level Codex guidance belongs in AGENTS.md or a reusable skill, compressing global instructions, or deploying this repository's skills to the maintainer's own agents (Codex through ~/.agents/skills, Claude Code through its config directory's skills folder).
 metadata:
   internal: true
 ---
@@ -43,15 +43,18 @@ Treat `<= 350` words as healthy, `351-399` as warning range, and `>= 400` as a h
 ## Skill Placement
 
 - Repository-level maintenance workflows belong in `$REPO_ROOT/.agents/skills/<skill-name>`.
-- User-level reusable skills maintained by this repository belong in `$REPO_ROOT/skills/<skill-name>` and are deployed with symlinks from `~/.agents/skills/<skill-name>`.
+- User-level reusable skills maintained by this repository belong in `$REPO_ROOT/skills/<skill-name>`.
+- On the maintainer's own machines, deploy each one as a symlink to this checkout, once per agent: `~/.agents/skills/<skill-name>` for Codex and `"${CLAUDE_CONFIG_DIR:-$HOME/.claude}/skills/<skill-name>"` for Claude Code (quote it: on macOS the path contains a space). Do not use `npx skills add` there: it copies the payload, and the copy drifts from the checkout. Other people install with `npx skills add`.
+- Before linking, find out what already sits at the target: a symlink, a copy the Skills CLI installed (listed in `${XDG_STATE_HOME:-~/.local/state}/skills/.skill-lock.json`), or a hand-made directory. List the planned changes and ask before replacing anything that is not already a symlink into this checkout; back up what you replace.
 - Do not deploy repository-only maintenance skills into user-level skill directories.
 - Avoid `~/.codex/skills` for new user skills; current Codex discovery uses `~/.agents/skills`.
+- Leave `"${CLAUDE_CONFIG_DIR:-$HOME/.claude}/skills/synced/"` alone; claude.ai sync manages it.
 
 ## Extraction Workflow
 
 1. Create or update the skill source under this repository.
 2. Replace detailed `~/.codex/AGENTS.md` content with a short `$skill-name` reference.
-3. For user-level skills, ensure `~/.agents/skills/<skill-name>` is a symlink to this repository's source.
+3. For user-level skills, ensure each agent's user skill directory links to this repository's source, as described under Skill Placement.
 4. Remove stale duplicate `~/.codex/skills/<skill-name>` entries only after confirming they are symlinks for the same skill, not real directories or unrelated files.
 5. Keep `~/.codex` as an external target; do not broaden its Git whitelist or touch runtime state unless explicitly requested.
 
@@ -60,7 +63,7 @@ Treat `<= 350` words as healthy, `351-399` as warning range, and `>= 400` as a h
 Run the relevant checks before declaring completion:
 
 - `quick_validate.py <skill-dir>` for each changed skill
-- `test -L ~/.agents/skills/<skill-name>` and `readlink ~/.agents/skills/<skill-name>` for user-level skill deployment
+- For user-level skill deployment, `test -L` and `readlink` on both `~/.agents/skills/<skill-name>` and `"${CLAUDE_CONFIG_DIR:-$HOME/.claude}/skills/<skill-name>"`
 - `wc -w ~/.codex/AGENTS.md`
 - `git diff --check`, and `git diff --cached --check` when changes are staged
 - `git status --short --untracked-files=all`
