@@ -1178,16 +1178,23 @@ HEREDOC = re.compile(r"(?<!<)<<(-?)[ \t]*\\?(['\"]?)([A-Za-z_][A-Za-z0-9_]*)\2")
 ABSOLUTE_PATH = re.compile(r"(?<![^\s'\"`=(:,])(?:~|\$\{?[A-Za-z_][A-Za-z0-9_]*(?::-[^}]*)?\}?)?/[^\s'\"`;|&<>(){}\[\],]+")
 
 
+SHELLS = {"sh", "bash", "zsh", "dash", "ksh"}
+
+
 def split_heredocs(text):
-    """The command without its here-document bodies, and the bodies. A body is the data fed to
-    a command's input, not words of the command."""
+    """The command without its here-document bodies, and the bodies as (text, is_script). A body
+    is the data fed to a command's input, not words of the command, unless that command is a
+    shell (`bash <<EOF`), which runs it."""
     lines = text.split("\n")
     kept, bodies, i = [], [], 0
     while i < len(lines):
         line = lines[i]
         kept.append(line)
         i += 1
-        for strip_tabs, _, delimiter in HEREDOC.findall(line):
+        for match in HEREDOC.finditer(line):
+            strip_tabs, delimiter = match.group(1), match.group(3)
+            words = re.split(r"[;&|()]", line[: match.start()])[-1].split()
+            is_script = bool(words) and os.path.basename(words[0]) in SHELLS
             body = []
             while i < len(lines):
                 end = lines[i].lstrip("\t") if strip_tabs else lines[i]
@@ -1195,7 +1202,7 @@ def split_heredocs(text):
                 if end == delimiter:
                     break
                 body.append(lines[i - 1])
-            bodies.append("\n".join(body))
+            bodies.append(("\n".join(body), is_script))
     return "\n".join(kept), bodies
 
 
@@ -1233,7 +1240,10 @@ def shell_leaks(text, repo, repo_prefixes, work_prefixes, cwd=None, depth=0):
     found = []
     cwd = cwd or os.path.normpath(str(repo))
     text, bodies = split_heredocs(text)
-    for body in bodies:
+    for body, is_script in bodies:
+        if is_script and depth < 3:
+            found.extend(shell_leaks(body, repo, repo_prefixes, work_prefixes, cwd, depth + 1)[0])
+            continue
         for match in ABSOLUTE_PATH.findall(body):
             if path_leak(match, cwd, repo_prefixes, work_prefixes)[1]:
                 found.append(match)
