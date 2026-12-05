@@ -68,7 +68,3 @@ A bug in the guard never blocks a command: on any error it lets the command thro
 3. Fill in the `simulators` file, then try one harmless command per agent (for example `xcrun simctl create probe X Y`, which fails on its own) and check that `agent-guard log` shows it. To see a refusal, switch that rule to `enforce` for the try and back afterwards.
 
 To remove it, delete the hook entries from Claude Code's `settings.json` and Codex's `hooks.json`, the Antigravity plugin folder, and the `packages` entry in Pi's `settings.json`.
-
-## Tests
-
-`tests/test-guard.sh` (needs `git` and `jq`) builds a repository with a worktree, a fake home folder and made-up simulators in a temporary folder, and checks what each rule refuses and lets through, the agents' hook formats, the modes and the log. The Pi extension needs Pi itself to try.

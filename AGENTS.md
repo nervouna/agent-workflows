@@ -1,23 +1,13 @@
-# Agent Workflows Workspace
+# Agent Workflows
 
-## Scope
+- `~/.codex` is an external target: inspect it read-only by default, change it only deliberately, and never mirror its runtime state here.
+- Never print secrets, session content, auth files or raw environment files.
+- Don't commit generated reports that contain local paths, account identifiers or sensitive config values unless reviewed.
+- Destructive maintenance commands need an explicit flag and a clear confirmation path.
+- Prefer small CLI commands with explicit output and a non-zero exit code for failed checks.
 
-- This repository stores reusable agent skills for Claude Code, Codex and other agents that read `SKILL.md`, plus Codex maintenance tools, tests, runbooks, and templates.
-- Do not mirror runtime state from `~/.codex`.
-- Treat `~/.codex` as an external target that tools inspect or update deliberately.
+## Public skills (`skills/`)
 
-## Safety
-
-- Default to read-only inspections for `~/.codex`.
-- Never print secrets, session content, auth files, or raw environment files.
-- Do not commit generated reports that contain local paths, account identifiers, or sensitive config values unless reviewed.
-- Destructive maintenance commands must require an explicit flag and a clear confirmation path.
-
-## Development
-
-- Use `uv` for Python commands.
-- Keep production code in `src/codex_maintenance/`.
-- Keep tests in `tests/`.
-- Run formatting, linting, tests and `git diff --check` before declaring code work complete.
-- Public skills follow the skill rules in `CONTRIBUTING.md`: self-contained, agent-neutral, no private hosts or personal paths, bash 3.2 scripts.
-- Prefer small CLI commands with explicit output and non-zero exit codes for failed checks.
+- Written for any agent that reads `SKILL.md`. When a skill relies on one agent's own features, say so in its prerequisites in `skills/README.md`.
+- No private hosts or account names: make them parameters, or keep the skill out of this repository.
+- Bundled scripts find their own folder even through a symlink, and keep runtime state under `${XDG_STATE_HOME:-~/.local/state}/<skill>`, never in the skill folder.

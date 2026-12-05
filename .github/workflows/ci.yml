@@ -1,0 +1,23 @@
+name: CI
+
+on:
+  push:
+    branches: [main]
+  pull_request:
+
+permissions:
+  contents: read
+
+jobs:
+  check:
+    # macOS, so `/bin/bash -n` checks the skill scripts with bash 3.2.
+    runs-on: macos-latest
+    steps:
+      - uses: actions/checkout@v4
+      - uses: astral-sh/setup-uv@v6
+      - run: uv sync --frozen
+      - run: uv run --frozen pytest
+      - run: uv run --frozen ruff format --check .
+      - run: uv run --frozen ruff check .
+      - name: Whitespace errors in the tree
+        run: git diff --check "$(git hash-object -t tree /dev/null)" HEAD

@@ -28,8 +28,6 @@ description: >-
 | Antigravity (`agy`) | [references/antigravity.md](references/antigravity.md) |
 | Pi Agent (`pi`) | [references/pi.md](references/pi.md) |
 
-**Templates and helpers** (relative to this `SKILL.md`): [templates/issue.md](templates/issue.md), [templates/brief.md](templates/brief.md), [templates/review.md](templates/review.md), [templates/pull_request_template.md](templates/pull_request_template.md), [scripts/orch.py](scripts/orch.py), [scripts/usage.py](scripts/usage.py).
-
 ## Scripts: pass parameters, never hand-write the output
 
 [scripts/orch.py](scripts/orch.py) does the mechanical steps: run `python3 <skill-dir>/scripts/orch.py <command> --help` for its options, pass parameters, and read the one JSON object it prints. In Pi, use the extension's tools for worktrees, branch sync, gates, merge and cleanup (`dispatch_worker`, `sync_pr_branch`, `watch_pr`, `finalize_pr`, `cleanup_worktree`), and `orch.py` for the rest: `review`, `post`, `milestone-status`, `brief`, `leftovers`, and the delivery record cells `finalize_pr` does not fill.
@@ -109,7 +107,7 @@ In order:
 
 ## Merge
 
-- Merge only after an "accepted" review (and any required CI / automated review gates, `orch.py gates`). `orch.py merge --pr N --sha <accepted head>` refuses any other head, uses the method the project's instructions name (`--method`) or else squash if allowed, else a merge commit, moves PRs stacked on the branch to `main` before deleting it, and confirms the merge.
+- Merge only after an "accepted" review (and any required CI / automated review gates, `orch.py gates`), with `orch.py merge --pr N --sha <accepted head>`, adding `--method` when the project's instructions name one.
 - Fill the delivery record with `orch.py delivery-record`: the actual resolved implementer model ID(s) (never tier aliases), total tokens and tool calls, rework rounds, dispatch-to-merge time (with implementation duration), defects found in review and in acceptance. `--usage` reads Pi, Codex and Antigravity sessions through `scripts/usage.py`; your client reference says where other numbers come from.
 - Clean up the implementer workspace only after its commits are pushed or merged (`orch.py cleanup` checks; see your client reference).
 

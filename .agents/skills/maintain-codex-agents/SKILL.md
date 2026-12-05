@@ -42,8 +42,6 @@ Treat `<= 350` words as healthy, `351-399` as warning range, and `>= 400` as a h
 
 ## Skill Placement
 
-- Repository-level maintenance workflows belong in `$REPO_ROOT/.agents/skills/<skill-name>`.
-- User-level reusable skills maintained by this repository belong in `$REPO_ROOT/skills/<skill-name>`.
 - On the maintainer's own machines, install them like anyone else, from the public repository: `npx skills add nervouna/agent-workflows --skill <skill-name> -g -a claude-code -a codex`. The CLI keeps one copy in `~/.agents/skills/<skill-name>`, which Codex reads, and links `"${CLAUDE_CONFIG_DIR:-$HOME/.claude}/skills/<skill-name>"` to it for Claude Code (quote it: on macOS the path contains a space).
 - A change reaches those machines only after it is merged to `main` and `npx skills update -g --source nervouna/agent-workflows` runs. Do not edit an installed copy: the next update overwrites it.
 - Before installing, find out what already sits at both targets: this repository's own install (listed with `"source": "nervouna/agent-workflows"` in `${XDG_STATE_HOME:-~/.local/state}/skills/.skill-lock.json`), another source's install, a symlink into a checkout, or a hand-made directory. List the planned changes and ask before replacing anything that is not this repository's own install; back up what you replace, and remove a symlink into a checkout first, so that the CLI does not write through it.
@@ -63,11 +61,7 @@ Treat `<= 350` words as healthy, `351-399` as warning range, and `>= 400` as a h
 
 Run the relevant checks before declaring completion:
 
-- `quick_validate.py <skill-dir>` for each changed skill
 - For user-level skill installs, the lock file entry's source, `readlink "${CLAUDE_CONFIG_DIR:-$HOME/.claude}/skills/<skill-name>"` (it should lead to `~/.agents/skills/<skill-name>`), and `diff -r` of `~/.agents/skills/<skill-name>` against `skills/<skill-name>` at `origin/main`
 - `wc -w ~/.codex/AGENTS.md`
-- `git diff --check`, and `git diff --cached --check` when changes are staged
 - `git status --short --untracked-files=all`
 - For changed routing, authorization, output or stopping rules, review representative task scenarios. Cover relevant boundaries such as advice-only requests, existing authorization, structured reviewer output or recurring blockers. Distinguish static analysis from executed workflows; metadata validation and word counts alone do not prove correct behavior.
-
-For commits in this repository, keep staged changes scoped and run the required pre-commit review gate.

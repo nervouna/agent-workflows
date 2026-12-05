@@ -149,8 +149,7 @@ A bare window capture looks unfinished on a white README. Put each one on a soft
 "$SF/frame-shot" <shots>/<name>.png docs/images/<name>.png --bg '<spec>'   # prints WxH and the README width
 ```
 
-- The input is the capture as taken (`-o`: no system shadow, transparent corners). The output adds 88 pt at the sides, 75 above and 100 below, a wide soft shadow and a tight contact shadow, at the capture's own scale, converted to sRGB. Don't resize it: the README shows it at its pixel width divided by the scale (the printed `README width`, half on Retina), so the window keeps its on-screen size and stays sharp. `--scale` is the capture's pixels per point (2 on Retina; compare the PNG's width with `winlist`'s WxH).
-- Background specs: `radial:CENTRE,EDGE`, `linear:C1,C2[,C3…]` (bottom-left to top-right), `blobs:BASE,C1[,C2…]` (soft blobs on a base fill), `solid:C`; `frame-shot` without arguments prints the details.
+- Don't resize the output: the README shows it at the printed `README width`, so the window keeps its on-screen size and stays sharp. Set `--scale` from the capture (2 on Retina; compare the PNG's width with `winlist`'s WxH). `frame-shot` without arguments prints its options and the background specs.
 - Pick the background once per repo, with the user, on the real capture. Get the brand colours from the banner, else the app icon: `"$SF/frame-shot" --palette docs/images/banner.jpg` (main colours by share, and the banner's border colour). Render three or four variants of the same capture, each to `<shots>/mock-<variant>.png`, and show them at README size (`"$SF/contact-sheet" <shots>/mocks.jpg <shots>/mock-*.png --cols 2 --width <README width>`, or send each file). The user picks from images, not from descriptions; wait for the pick, write it into `notes/<repo>.md`, and use it for every window shot in that repo.
 - Variants to derive from the palette (the example column comes from a cream banner with brown, caramel and blue):
 
@@ -162,7 +161,6 @@ A bare window capture looks unfinished on a white README. Put each one on a soft
   | dark | a very dark brand tone with deep blobs | `blobs:2E201A,8A5A3C,2F5FA8` |
 
   With no banner or icon colours, offer light neutral greys and one dark variant. Check each mock: the window's edge must stay visible (a dark window loses its shadow on a dark background), and the colours must not fight the UI's accent colour.
-- `frame-shot` is Python (Pillow and numpy through `uv run --script`), so it runs the same on macOS and Linux. Window capture itself is macOS-only here; a capture with square corners is framed as a rectangle.
 - Phone shots and terminal renders are not framed unless the user asks.
 
 ### Terminal apps (PTY capture, rendered)
@@ -176,10 +174,6 @@ A bare window capture looks unfinished on a white README. Put each one on a soft
 - `render-term` uses xterm.js from jsdelivr in headless Chrome, so it needs the network. cols/rows must match the capture.
 - Fixture output looks like a test; a short real session reads better. A real session that calls a model costs cents: ask first, and use a throwaway directory with no private data.
 - Read the PNG before using it: check wrapping, colours and that no private paths, keys or usernames show.
-
-### Contact sheet
-
-`"$SF/contact-sheet" <out.jpg> <img>... [--cols 2 --width 640]` tiles images with their paths as labels, to review many shots or banners at once.
 
 ## 5. Banner and social preview (only when the user asks)
 
