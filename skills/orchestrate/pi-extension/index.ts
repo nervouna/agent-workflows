@@ -35,6 +35,7 @@ import {
 	ensureWorktree,
 	findRepoRoot,
 	listWorktrees,
+	projectApprovalProblem,
 	removeWorktree,
 	sanitizeSegment,
 	stripLeadingAt,
@@ -312,7 +313,14 @@ function nextResumeJobId(baseJobId: string, existing: Map<string, WorkerJob>): s
 const ApproveProjectParam = Type.Optional(
 	Type.Boolean({
 		description:
-			"Pass --approve so the worker loads the worktree's trust-gated project resources (.pi/settings.json, .pi extensions and skills, .agents/skills). Without it, a worktree with no saved trust decision and defaultProjectTrust \"ask\" or \"never\" skips them. Default: false.",
+			"Pass --approve so the worker loads the worktree's trust-gated project resources (.pi/settings.json, .pi extensions and skills, .agents/skills). Without it, a worktree with no saved trust decision and defaultProjectTrust \"ask\" or \"never\" skips them. Allowed only when this call creates the worktree on a new branch from the default branch: with project trust Pi runs code that can reach any file in the worktree, so --approve vouches only for a checkout nobody has written to. Refused otherwise, with nothing started. Default: false.",
+	}),
+);
+
+const ResumeApproveParam = Type.Optional(
+	Type.Boolean({
+		description:
+			"Refused when true: a resumed worktree holds a worker's writes, and --approve would let Pi run them at startup. Rework runs without project resources; resume_worker never inherits approveProject.",
 	}),
 );
 
@@ -389,7 +397,7 @@ const ResumeWorkerParams = Type.Object({
 			description: "Optional Pi --thinking override",
 		}),
 	),
-	approveProject: ApproveProjectParam,
+	approveProject: ResumeApproveParam,
 	newJobId: Type.Optional(Type.String({ description: "Optional job ID for this resumed run" })),
 });
 
@@ -816,6 +824,12 @@ export default function (pi: ExtensionAPI) {
 					baseRef: params.baseRef ?? DEFAULT_BASE_REF,
 					signal,
 				});
+				if (approveProject) {
+					const problem = await projectApprovalProblem({ worktree, signal });
+					if (problem) {
+						throw new Error(`Refusing --approve: ${problem}. Nothing was started; run without approveProject.`);
+					}
+				}
 
 				const existingInWorktree = findRunningWorkerInWorktree(worktree.worktreePath);
 				if (existingInWorktree) {
@@ -936,6 +950,11 @@ export default function (pi: ExtensionAPI) {
 				if (!message) {
 					throw new Error("message must not be empty.");
 				}
+				if (params.approveProject) {
+					throw new Error(
+						"Refusing --approve: a resumed worktree holds a worker's writes, and Pi would run them at startup. Nothing was started; resume without approveProject.",
+					);
+				}
 
 				const priorJob = params.jobId?.trim() ? jobs.get(params.jobId.trim()) : undefined;
 				if (params.jobId?.trim() && !priorJob && !params.sessionId?.trim()) {
@@ -993,13 +1012,11 @@ export default function (pi: ExtensionAPI) {
 				const modelOverride = params.model?.trim() || undefined;
 				const thinking = params.thinking;
 				const tools = priorJob?.tools;
-				const approveProject = params.approveProject ?? priorJob?.approveProject ?? false;
 				// Passing the file (not the ID) means Pi opens it directly and never prompts on stdin.
 				const piArgs = ["--session", sessionFile, "-p"];
 				if (modelOverride) piArgs.push("--model", modelOverride);
 				if (thinking) piArgs.push("--thinking", thinking);
 				if (tools) piArgs.push("--tools", tools);
-				if (approveProject) piArgs.push("--approve");
 
 				const job: WorkerJob = {
 					jobId,
@@ -1008,7 +1025,6 @@ export default function (pi: ExtensionAPI) {
 					model: modelOverride ?? priorJob?.model ?? "(session default)",
 					thinking: thinking ?? priorJob?.thinking,
 					tools,
-					approveProject,
 					sessionId,
 					sessionFile,
 					worktreePath,

@@ -27,6 +27,8 @@ export interface EnsureWorktreeResult {
 	branch?: string;
 	repoRoot: string;
 	created: boolean;
+	// The base ref, when this call created the worktree on a new branch from it.
+	fromBase?: string;
 }
 
 export interface RemoveWorktreeOptions {
@@ -238,7 +240,44 @@ export async function ensureWorktree(options: EnsureWorktreeOptions): Promise<En
 		throw new Error(`Failed to ${action}: ${add.stderr || `exit ${add.code}`}. ${notes.join(" ")}`);
 	}
 
-	return { worktreePath: resolvedPath, branch, repoRoot, created: true };
+	return { worktreePath: resolvedPath, branch, repoRoot, created: true, fromBase: newBranch ? baseRef : undefined };
+}
+
+// --approve trusts whatever Pi finds when the worker starts, and with project trust Pi runs code
+// that can reach any file in the worktree: extensions import repository modules, .pi/mcp.json
+// starts repository scripts, settings name local packages. No comparison of a few folders bounds
+// that, so --approve may only vouch for a checkout nobody has written to: a worktree this call
+// just created, on a new branch from the default branch. Pi also loads .agents/skills from
+// ancestor directories; those the main checkout shares were trusted with it, the worktree parent
+// was not. A worker that rewrites refs, git hooks or the user's Pi config can get around any local
+// check; project trust is not a boundary against the agent itself (Pi's docs/security.md).
+export async function projectApprovalProblem(options: {
+	worktree: EnsureWorktreeResult;
+	signal?: AbortSignal;
+}): Promise<string | undefined> {
+	const { worktree, signal } = options;
+	if (!worktree.created || !worktree.fromBase) {
+		return `${worktree.worktreePath} ${worktree.created ? "is on an existing branch" : "already existed"}, so a worker may have written to it`;
+	}
+	const head = await runGit(["symbolic-ref", "--short", "refs/remotes/origin/HEAD"], worktree.repoRoot, signal);
+	const defaultRef = head.code === 0 && head.stdout ? head.stdout : DEFAULT_BASE_REF;
+	const commit = async (ref: string) =>
+		(await runGit(["--no-replace-objects", "rev-parse", "--verify", "--quiet", `${ref}^{commit}`], worktree.repoRoot, signal)).stdout;
+	const [base, trusted] = await Promise.all([commit(worktree.fromBase), commit(defaultRef)]);
+	if (!base || base !== trusted) {
+		return `it was created from ${worktree.fromBase}, not from ${defaultRef}, the copy the user trusted`;
+	}
+	const repoAncestors = new Set<string>();
+	for (let dir = canonicalizePath(worktree.repoRoot); ; dir = path.dirname(dir)) {
+		repoAncestors.add(dir);
+		if (path.dirname(dir) === dir) break;
+	}
+	for (let dir = path.dirname(canonicalizePath(worktree.worktreePath)); !repoAncestors.has(dir); dir = path.dirname(dir)) {
+		const skills = path.join(dir, ".agents", "skills");
+		if (fs.existsSync(skills)) return `Pi would also load ${skills}, which the main checkout does not share`;
+		if (path.dirname(dir) === dir) break;
+	}
+	return undefined;
 }
 
 export async function removeWorktree(options: RemoveWorktreeOptions): Promise<{ worktreePath: string; branch?: string }> {

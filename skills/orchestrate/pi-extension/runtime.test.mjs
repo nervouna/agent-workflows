@@ -225,6 +225,48 @@ test("workers survive session replacement, results reach the active session, and
 	}
 });
 
+test("approveProject passes --approve only on a fresh worktree from the default branch, and rework never inherits it", { skip: !PI && "Pi is not installed globally" }, async () => {
+	const { root, ext, repo, fakePi } = setupSandbox();
+	const savedArgv1 = process.argv[1];
+	const savedSleep = process.env.FAKE_PI_SLEEP_MS;
+	process.argv[1] = fakePi;
+	process.env.FAKE_PI_SLEEP_MS = "100";
+	const ctx = { cwd: repo, hasUI: false, sessionManager: { getBranch: () => [], getEntries: () => [] } };
+	try {
+		const factory = (await import(path.join(ext, "index.ts"))).default;
+		const api = fakePiApi("A");
+		factory(api);
+		await api.emit("session_start", { reason: "startup" }, ctx);
+		const results = () => api.log.filter((entry) => entry.customType === "worker-result");
+
+		const first = await api.tools.dispatch_worker.execute("1", { prompt: "brief", branch: "7-x", issue: 7, approveProject: true }, undefined, undefined, ctx);
+		await waitFor(() => results().length === 1);
+		assert.match(results()[0].content, /args=.* --approve/);
+
+		const worktree = first.details.job.worktreePath;
+		await assert.rejects(
+			api.tools.dispatch_worker.execute("2", { prompt: "again", worktreePath: worktree, approveProject: true }, undefined, undefined, ctx),
+			/Refusing --approve: .*already existed.*Nothing was started/,
+		);
+
+		const session = path.join(root, "worker.jsonl");
+		fs.writeFileSync(session, `${JSON.stringify({ type: "session", version: 3, id: "w", timestamp: "t", cwd: worktree })}\n`);
+		const resume = (extra) => api.tools.resume_worker.execute("3", { message: "fix", jobId: first.details.job.jobId, sessionId: session, ...extra }, undefined, undefined, ctx);
+		await assert.rejects(resume({ approveProject: true }), /Refusing --approve: a resumed worktree holds a worker's writes/);
+		assert.equal(results().length, 1, "a refused run starts no worker");
+
+		await resume({});
+		await waitFor(() => results().length === 2);
+		assert.doesNotMatch(results()[1].content, /--approve/, "rework does not inherit approveProject");
+		await api.emit("session_shutdown", { reason: "quit" }, ctx);
+	} finally {
+		process.argv[1] = savedArgv1;
+		if (savedSleep === undefined) delete process.env.FAKE_PI_SLEEP_MS;
+		else process.env.FAKE_PI_SLEEP_MS = savedSleep;
+		fs.rmSync(root, { recursive: true, force: true });
+	}
+});
+
 test("PR tools: gate outcomes, merge refusal before writes, one review per head, allowed merge method, safe cleanup", { skip: !PI && "Pi is not installed globally" }, async () => {
 	const { root, ext, repo } = setupSandbox();
 	const savedPath = process.env.PATH;

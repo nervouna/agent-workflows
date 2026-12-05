@@ -35,6 +35,7 @@ import {
 	existingWorktreeProblem,
 	listWorktrees,
 	parseWorktreeList,
+	projectApprovalProblem,
 } from "./worktree.ts";
 
 const bot = { login: "chatgpt-codex-connector[bot]" };
@@ -531,6 +532,40 @@ test("ensureWorktree creates and reuses linked worktrees but refuses the main ch
 		await assert.rejects(ensureWorktree({ cwd: repo, worktreePath: created.worktreePath }), /locked \(initializing\)/);
 		const entries = await listWorktrees(repo);
 		assert.equal(entries.find((entry) => entry.path === created.worktreePath)?.locked, "initializing");
+	} finally {
+		cleanup();
+	}
+});
+
+test("approval vouches only for a worktree just created on a new branch from the default branch", async () => {
+	const { root, repo, cleanup } = await scratchRepo();
+	try {
+		const fresh = await ensureWorktree({ cwd: repo, branch: "9-pi" });
+		assert.equal(fresh.fromBase, "origin/main");
+		assert.equal(await projectApprovalProblem({ worktree: fresh }), undefined);
+
+		const reused = await ensureWorktree({ cwd: repo, branch: "9-pi", worktreePath: fresh.worktreePath });
+		assert.match(await projectApprovalProblem({ worktree: reused }), /already existed, so a worker may have written to it/);
+
+		await git(repo, "branch", "10-old");
+		const existing = await ensureWorktree({ cwd: repo, branch: "10-old" });
+		assert.equal(existing.created, true);
+		assert.match(await projectApprovalProblem({ worktree: existing }), /is on an existing branch/);
+
+		await git(fresh.worktreePath, "commit", "-q", "--allow-empty", "-m", "worker");
+		await git(fresh.worktreePath, "push", "-q", "origin", "9-pi");
+		await git(repo, "fetch", "-q", "origin");
+		const stacked = await ensureWorktree({ cwd: repo, branch: "11-stacked", baseRef: "origin/9-pi" });
+		assert.match(await projectApprovalProblem({ worktree: stacked }), /created from origin\/9-pi, not from origin\/main/);
+
+		const tip = await git(repo, "rev-parse", "origin/main");
+		const bySha = await ensureWorktree({ cwd: repo, branch: "12-sha", baseRef: tip });
+		assert.equal(await projectApprovalProblem({ worktree: bySha }), undefined, "the default branch's tip by commit is the same copy");
+
+		const parentSkills = path.join(root, "repo-worktrees", ".agents", "skills");
+		fs.mkdirSync(parentSkills, { recursive: true });
+		const another = await ensureWorktree({ cwd: repo, branch: "13-fresh" });
+		assert.equal(await projectApprovalProblem({ worktree: another }), `Pi would also load ${parentSkills}, which the main checkout does not share`);
 	} finally {
 		cleanup();
 	}
