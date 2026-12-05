@@ -32,6 +32,9 @@ skills. Do not redefine `HOME`, `home` or `CODEX_HOME` to simulate another user.
 ```sh
 set -eu
 skill_source=$(pwd -P)
+# The public skills are the directories under skills/; the tests keep this
+# list equal to PUBLIC_SKILLS in tests/test_skill_distribution.py.
+public_names=$(cd "$skill_source/skills" && for entry in */SKILL.md; do dirname "$entry"; done | sort)
 smoke_root=$(mktemp -d)
 single_target=$(mktemp -d)
 all_target=$(mktemp -d)
@@ -67,38 +70,46 @@ smoke_env env INSTALL_INTERNAL_SKILLS=1 \
   npx --yes "skills@$skills_version" add "$skill_source" --list
 
 (cd "$single_target" && smoke_env npx --yes "skills@$skills_version" \
-  add "$skill_source" --skill app-icon-design -a codex --yes)
+  add "$skill_source" --skill app-icon-design -a claude-code --yes)
 (cd "$all_target" && smoke_env npx --yes "skills@$skills_version" \
-  add "$skill_source" --skill '*' -a codex --yes)
+  add "$skill_source" --skill '*' -a claude-code -a codex --yes)
 ```
 
 Record the version, commands, exit statuses and temporary paths in local evidence, not in README
 snapshots. After the initial download,
 `npx --offline --yes "skills@$skills_version" ...` can reuse the isolated cache.
 
-Default discovery must list exactly the eight names below. With `INSTALL_INTERNAL_SKILLS=1`, it
-must additionally list `maintain-codex-agents`. Internal metadata is only a default filter: an
+Default discovery must list exactly the names in `public_names`. With `INSTALL_INTERNAL_SKILLS=1`,
+it must additionally list `maintain-codex-agents`. Internal metadata is only a default filter: an
 explicit named request can also select the internal skill without the override. It is not access
 control and the source will remain publicly readable.
 
-Verify complete installed payloads, not just command success. In the same shell, check exact names,
-reject links, and compare all files including `LICENSE`, `SKILL.md`, `agents/openai.yaml` and
-supporting resources. Every command below must succeed:
+Verify complete installed payloads, not just command success. Claude Code alone gets a copy in
+`.claude/skills/`. With both agents, the CLI keeps one copy in `.agents/skills/` and Claude Code's
+entry is a relative link to it. Both targets also get a `skills-lock.json` in their root. In the
+same shell, check exact names, check that payloads contain no links, and compare all files
+including `LICENSE`, `SKILL.md`, `agents/openai.yaml` and supporting resources, and that bundled
+scripts stay executable. Every command below must succeed:
 
 ```sh
-public_names='app-icon-design apple-signing-workflow keep-calm-and-yolo-on
-mcp-secrets-and-local-config node-npm-workflow project-memory python-workflow
-review-and-merge-branch'
 installed_names() {
-  find "$1/.agents/skills" -mindepth 1 -maxdepth 1 -exec basename {} \; | sort
+  find "$1" -mindepth 1 -maxdepth 1 -exec basename {} \; | sort
 }
-test "$(installed_names "$single_target")" = app-icon-design
-test "$(installed_names "$all_target")" = "$(printf '%s\n' $public_names | sort)"
-test -z "$(find "$single_target/.agents" "$all_target/.agents" -type l -print)"
+test "$(installed_names "$single_target/.claude/skills")" = app-icon-design
+test ! -e "$single_target/.agents"
+test "$(installed_names "$all_target/.agents/skills")" = "$public_names"
+test "$(installed_names "$all_target/.claude/skills")" = "$public_names"
+test -z "$(find "$single_target/.claude" "$all_target/.agents" -type l -print)"
 diff -r "$skill_source/skills/app-icon-design" \
-  "$single_target/.agents/skills/app-icon-design"
+  "$single_target/.claude/skills/app-icon-design"
 for skill_name in $public_names; do
+  test "$(readlink "$all_target/.claude/skills/$skill_name")" = \
+    "../../.agents/skills/$skill_name"
   diff -r "$skill_source/skills/$skill_name" "$all_target/.agents/skills/$skill_name"
+done
+# diff -r compares content only: check that scripts keep their executable bit.
+for script in $(git -C "$skill_source" ls-files -s skills | awk '$1 == "100755" {print $4}'); do
+  test -x "$all_target/.agents/$script"
 done
 ```
 
@@ -125,7 +136,12 @@ Before making the repository public:
    with the approved commit and record the resolved remote revision. Test on another computer
    before claiming cross-machine acceptance.
 
-For normal Codex use, `-a codex` installs to the current project's `.agents/skills/`; adding `-g`
-uses `~/.agents/skills/`. A global install may overwrite same-named skills and is not part of the
-isolated smoke check above. Do not use `--all` as a substitute for the explicit public skill
+For normal use, `-a claude-code` installs to the current project's `.claude/skills/` and `-a codex`
+to `.agents/skills/`; with both, Claude Code's entry links to the `.agents/skills/` copy. Adding
+`-g` uses `$CLAUDE_CONFIG_DIR/skills/` (by default `~/.claude/skills/`) and `~/.agents/skills/`. A
+global install may overwrite same-named skills and is not part of the isolated smoke check above. Do not use `--all` as a substitute for the explicit public skill
 selection `--skill '*'`. Consumers do not need uv or this repository's development dependencies.
+
+The maintainer's own machines do not use `npx skills add` for these skills: each agent's user skill
+directory links to a local checkout instead, so edits are never copied and left behind. The internal
+`maintain-codex-agents` skill describes that layout.

@@ -1,0 +1,20 @@
+#!/bin/bash
+# simq-guard: PreToolUse hook on Bash. Refuses commands that boot an iOS simulator or run
+# xcodebuild tests outside `simq run`; the checks live in `simq guard`.
+# Bash 3.2 compatible (macOS /bin/bash).
+input=$(cat)
+# Most commands mention neither tool: let them through without starting Python.
+case $input in
+  *xcodebuild*|*simctl*) ;;
+  *) exit 0 ;;
+esac
+[ "$(uname -s)" = Darwin ] || exit 0
+command -v python3 >/dev/null 2>&1 || exit 0
+dir="$(dirname "$(readlink -f "${BASH_SOURCE[0]}")")"
+# The refusal message shows simq at the path the hook was registered with (symlinks kept), so
+# the suggested command matches the user's setup.
+if [ -z "${SIMQ_COMMAND:-}" ]; then
+  SIMQ_COMMAND="\"$(cd "$(dirname "${BASH_SOURCE[0]}")" && pwd)/simq\""
+  export SIMQ_COMMAND
+fi
+printf '%s' "$input" | exec python3 "$dir/simq" guard

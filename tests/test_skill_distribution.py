@@ -14,9 +14,12 @@ PUBLIC_SKILLS = {
     "keep-calm-and-yolo-on",
     "mcp-secrets-and-local-config",
     "node-npm-workflow",
+    "orchestrate",
     "project-memory",
     "python-workflow",
+    "repo-storefront",
     "review-and-merge-branch",
+    "simq",
 }
 
 

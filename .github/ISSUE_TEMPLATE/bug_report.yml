@@ -35,9 +35,12 @@ body:
         - keep-calm-and-yolo-on
         - mcp-secrets-and-local-config
         - node-npm-workflow
+        - orchestrate
         - project-memory
         - python-workflow
+        - repo-storefront
         - review-and-merge-branch
+        - simq
         - Skill installation
         - codex-maintenance audit
         - Docs
@@ -54,7 +57,7 @@ body:
     id: agent
     attributes:
       label: Agent and version
-      description: For example Codex CLI 0.159.0.
+      description: For example Claude Code 2.1.0 or Codex CLI 0.159.0.
   - type: input
     id: os
     attributes:

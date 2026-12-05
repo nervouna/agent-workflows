@@ -1,0 +1,1024 @@
+#!/usr/bin/env python3
+"""simq: a machine-wide queue that caps how many iOS simulators run tests at once.
+
+  simq run --device <udid|name> -- <command...>
+      Wait for a free slot, boot the device, run the command, shut the device down,
+      release the slot, and exit with the command's status.
+  simq status
+      List the slot holders, the waiters and the booted simulators no slot holds.
+  simq guard
+      PreToolUse hook body (bin/simq-guard pipes the hook JSON in): refuse Bash commands
+      that boot a simulator or run xcodebuild tests outside `simq run`.
+
+Slots are flock(2) locks on files under ${XDG_STATE_HOME:-~/.local/state}/simq. The kernel
+drops a lock when its holder exits, even on SIGKILL, so no lock goes stale.
+Sessions take turns: a free slot goes to a waiter of the session that holds the fewest slots,
+then of the session served longest ago, then to that session's oldest run. A session is
+$SIMQ_SESSION, else Claude Code's $CLAUDE_CODE_SESSION_ID; a run without either is a session
+of its own.
+simq never shuts down or kills anything it did not start.
+Compatible with Python 3.9 (macOS /usr/bin/python3).
+"""
+import errno
+import fcntl
+import json
+import os
+import re
+import shlex
+import signal
+import subprocess
+import sys
+import time
+
+STATE_DIR = os.path.join(os.environ.get("XDG_STATE_HOME") or os.path.expanduser("~/.local/state"), "simq")
+WAITERS_DIR = os.path.join(STATE_DIR, "waiters")
+ORPHANS_DIR = os.path.join(STATE_DIR, "orphans")
+SERVED_DIR = os.path.join(STATE_DIR, "served")  # one file per session, touched when it gets a slot
+SIMQ = os.path.realpath(__file__)
+# How the refusal message writes the simq command: $SIMQ_COMMAND (bin/simq-guard sets it to the
+# path the hook was registered with), else the path this script was started from.
+SIMQ_DISPLAY = os.environ.get("SIMQ_COMMAND") or '"%s"' % os.path.abspath(sys.argv[0])
+
+EXIT_SIMQ = 125  # simq's own failures, as `timeout` and `env` do
+POLL = 1.0  # seconds between queue checks
+GRACE = 30  # seconds a signalled command gets to exit before SIGKILL
+LEFTOVER_GRACE = 5  # seconds what the command left running gets after SIGTERM, before SIGKILL
+SERVED_TTL = 86400  # seconds a session's last turn is remembered
+
+
+def env_number(name, default, cast):
+    try:
+        value = cast(os.environ.get(name, default))
+    except ValueError:
+        value = default
+    return value if value > 0 else default
+
+
+SLOTS = env_number("SIMQ_SLOTS", 2, int)
+STATUS_INTERVAL = env_number("SIMQ_STATUS_INTERVAL", 60, float)
+# Tests: skip simctl entirely (no device lookup, boot or shutdown).
+FAKE = os.environ.get("SIMQ_FAKE_DEVICE") == "1"
+
+
+def say(msg):
+    print("simq: " + msg, file=sys.stderr, flush=True)
+
+
+def fail(msg):
+    say(msg)
+    sys.exit(EXIT_SIMQ)
+
+
+# --- locks and records ---------------------------------------------------------------
+
+def try_lock(path, create=True):
+    """Take an exclusive flock on path without waiting: the fd, or None if someone holds it."""
+    fd = os.open(path, os.O_RDWR | (os.O_CREAT if create else 0), 0o644)
+    try:
+        fcntl.flock(fd, fcntl.LOCK_EX | fcntl.LOCK_NB)
+    except OSError as e:
+        os.close(fd)
+        if e.errno in (errno.EWOULDBLOCK, errno.EAGAIN):
+            return None
+        raise
+    return fd
+
+
+def is_held(path):
+    try:
+        fd = try_lock(path, create=False)
+    except FileNotFoundError:
+        return False
+    if fd is None:
+        return True
+    os.close(fd)
+    return False
+
+
+def read_json(path):
+    try:
+        with open(path) as f:
+            return json.load(f)
+    except (OSError, ValueError):
+        return None
+
+
+def write_json(path, data):
+    tmp = "%s.%d.tmp" % (path, os.getpid())
+    with open(tmp, "w") as f:
+        json.dump(data, f)
+    os.replace(tmp, path)
+
+
+def unlink(path):
+    try:
+        os.unlink(path)
+    except FileNotFoundError:
+        pass
+
+
+def pid_alive(pid):
+    try:
+        os.kill(pid, 0)
+    except ProcessLookupError:
+        return False
+    except PermissionError:
+        pass
+    return True
+
+
+def slot_lock(i):
+    return os.path.join(STATE_DIR, "slot-%d.lock" % i)
+
+
+def slot_info(i):
+    return os.path.join(STATE_DIR, "slot-%d.json" % i)
+
+
+def slot_numbers():
+    """Slots 1..SIMQ_SLOTS, plus higher ones a run with a larger SIMQ_SLOTS created."""
+    top = SLOTS
+    try:
+        for name in os.listdir(STATE_DIR):
+            m = re.match(r"slot-(\d+)\.lock$", name)
+            if m:
+                top = max(top, int(m.group(1)))
+    except FileNotFoundError:
+        pass
+    return range(1, top + 1)
+
+
+def holders():
+    """[(slot, info)] for the held slots; info is {} while a new holder has not written it yet."""
+    out = []
+    for i in slot_numbers():
+        if is_held(slot_lock(i)):
+            info = read_json(slot_info(i)) or {}
+            if info.get("pid") and not pid_alive(info["pid"]):
+                info = {}
+            out.append((i, info))
+    return out
+
+
+def live_waiters():
+    """[(ticket, info)] oldest first. Drops the tickets of waiters that died."""
+    out = []
+    try:
+        names = sorted(os.listdir(WAITERS_DIR))
+    except FileNotFoundError:
+        return out
+    for name in names:
+        if name.startswith(".") or not name.endswith(".lock"):
+            continue
+        path = os.path.join(WAITERS_DIR, name)
+        try:
+            fd = try_lock(path, create=False)
+        except FileNotFoundError:
+            continue
+        if fd is not None:
+            # A live waiter holds its ticket's lock; this one's waiter is gone.
+            unlink(path)
+            os.close(fd)
+            continue
+        out.append((name, read_json(path) or {}))
+    return out
+
+
+def session_id():
+    return os.environ.get("SIMQ_SESSION") or os.environ.get("CLAUDE_CODE_SESSION_ID") or None
+
+
+def session_key(info):
+    return info.get("session") or "pid-%s" % info.get("pid")
+
+
+def served_file(key):
+    return os.path.join(SERVED_DIR, re.sub(r"[^A-Za-z0-9._-]", "_", key))
+
+
+def last_served(key):
+    try:
+        return os.stat(served_file(key)).st_mtime
+    except FileNotFoundError:
+        return 0.0
+
+
+def mark_served(key):
+    os.makedirs(SERVED_DIR, exist_ok=True)
+    with open(served_file(key), "a"):
+        pass
+    os.utime(served_file(key))
+    cutoff = time.time() - SERVED_TTL
+    for name in os.listdir(SERVED_DIR):
+        path = os.path.join(SERVED_DIR, name)
+        try:
+            if os.stat(path).st_mtime < cutoff:
+                unlink(path)
+        except FileNotFoundError:
+            pass
+
+
+def serving_order(waiters, held):
+    """The waiters in the order they get slots, if no holder leaves meanwhile: sessions take turns,
+    and a session gets every slot no other session waits for."""
+    holding, last = {}, {}
+    for _, info in held:
+        if info:
+            k = session_key(info)
+            holding[k] = holding.get(k, 0) + 1
+    left = list(waiters)
+    for _, info in left:
+        last.setdefault(session_key(info), last_served(session_key(info)))
+    order, turn = [], time.time()
+    while left:
+        # min() keeps the first of equals, and the waiters come oldest first.
+        pick = min(left, key=lambda w: (holding.get(session_key(w[1]), 0), last[session_key(w[1])]))
+        left.remove(pick)
+        order.append(pick)
+        k = session_key(pick[1])
+        holding[k] = holding.get(k, 0) + 1
+        turn += 1
+        last[k] = turn
+    return order
+
+
+def orphan_records():
+    """Records of runs that died holding a device simq booted: {udid: record}."""
+    out = {}
+    try:
+        for name in os.listdir(ORPHANS_DIR):
+            if name.endswith(".json"):
+                rec = read_json(os.path.join(ORPHANS_DIR, name))
+                if rec and rec.get("device", {}).get("udid"):
+                    out[rec["device"]["udid"]] = rec
+    except FileNotFoundError:
+        pass
+    for i in slot_numbers():
+        rec = read_json(slot_info(i))
+        if rec and rec.get("booted_by_simq") and not is_held(slot_lock(i)):
+            out[rec["device"]["udid"]] = rec
+    return out
+
+
+# --- display -------------------------------------------------------------------------
+
+def ago(t):
+    s = int(time.time() - t)
+    if s < 60:
+        return "%ds" % s
+    if s < 3600:
+        return "%dm" % (s // 60)
+    return "%dh%02dm" % (s // 3600, s % 3600 // 60)
+
+
+def clock(t):
+    return time.strftime("%H:%M:%S", time.localtime(t))
+
+
+def home(path):
+    h = os.path.expanduser("~")
+    return "~" + path[len(h):] if path == h or path.startswith(h + "/") else path
+
+
+def device_label(dev):
+    if not dev:
+        return "?"
+    if dev.get("name") and dev["name"] != dev.get("udid"):
+        return "%s (%s)" % (dev["name"], dev["udid"])
+    return dev.get("udid", "?")
+
+
+def command_label(cmd, width=None):
+    text = shlex.join(cmd or [])
+    if width and len(text) > width:
+        text = text[:width - 1] + "…"
+    return text
+
+
+def describe(info, width=None):
+    if not info:
+        return "(holder starting)"
+    return "pid %d%s, %s since %s (%s), %s, %s: %s" % (
+        info["pid"], " (session %s)" % info["session"][:8] if info.get("session") else "",
+        info.get("phase", "?"), clock(info["started"]), ago(info["started"]),
+        device_label(info.get("device")), home(info.get("cwd", "?")), command_label(info.get("command"), width))
+
+
+# --- simulators ----------------------------------------------------------------------
+
+def runtime_label(key):
+    m = re.search(r"SimRuntime\.(\w+?)-(\d+)-(\d+)$", key)
+    return "%s %s.%s" % m.groups() if m else key
+
+
+def list_devices(*extra):
+    r = subprocess.run(["xcrun", "simctl", "list", "devices"] + list(extra) + ["-j"],
+                       capture_output=True, text=True)
+    if r.returncode:
+        fail("xcrun simctl list devices failed: " + r.stderr.strip())
+    devices = []
+    for runtime, items in json.loads(r.stdout).get("devices", {}).items():
+        for d in items:
+            d = dict(d)
+            d["runtime"] = runtime_label(runtime)
+            devices.append(d)
+    return devices
+
+
+def resolve_device(spec):
+    if FAKE:
+        return {"udid": spec, "name": spec, "runtime": "fake"}
+    devices = list_devices()
+    found = [d for d in devices if d["udid"].lower() == spec.lower()] or [d for d in devices if d["name"] == spec]
+    if not found:
+        fail("no simulator is called %r. List them with `xcrun simctl list devices`, or create your own with "
+             "`xcrun simctl create <name> <device type> <runtime>`." % spec)
+    if len(found) > 1:
+        fail("%d simulators are called %r; pass a UDID instead: %s"
+             % (len(found), spec, ", ".join("%s (%s)" % (d["udid"], d["runtime"]) for d in found)))
+    d = found[0]
+    if not d.get("isAvailable", True):
+        fail("simulator %s is unavailable: %s" % (device_label(d), d.get("availabilityError", "")))
+    return {"udid": d["udid"], "name": d["name"], "runtime": d["runtime"]}
+
+
+def device_state(udid):
+    for d in list_devices():
+        if d["udid"] == udid:
+            return d.get("state", "?")
+    return "?"
+
+
+# --- run -----------------------------------------------------------------------------
+
+class Interrupted(Exception):
+    pass
+
+
+class Run:
+    """One `simq run`: the queue ticket, the slot it holds, the device and the command."""
+
+    def __init__(self, device, command):
+        self.device = device
+        self.command = command
+        self.slot = None
+        self.slot_fd = None
+        self.ticket_fd = None
+        self.ticket = None
+        self.child = None
+        self.aux = None  # simctl bootstatus while booting
+        self.signals = []
+        self.signal_time = None
+        self.closing = False
+        self.info = {"pid": os.getpid(), "session": session_id(),
+                     "cwd": os.getcwd(), "device": device, "command": command,
+                     "queued": time.time(), "started": time.time(), "phase": "waiting",
+                     "booted_by_simq": False}
+
+    # Signals: while the command runs, pass them on to its process group and keep waiting for
+    # it; before and after, unwind to the cleanup in main(). The group is the command's own, so
+    # a terminal's Ctrl-C reaches only simq, which passes it on.
+    def on_signal(self, signum, frame):
+        self.signals.append(signum)
+        if self.closing:
+            return
+        if self.signal_time is None:
+            self.signal_time = time.monotonic()
+        if self.child is not None and self.child.poll() is None:
+            self.signal_group(signal.SIGKILL if len(self.signals) > 1 else signum)
+            return
+        raise Interrupted(signum)
+
+    def signal_group(self, signum):
+        """Signal the command's process group; False when none of it is left to signal."""
+        try:
+            os.killpg(self.child.pid, signum)
+            return True
+        except OSError:
+            # ESRCH: the group is empty. macOS answers EPERM for a group of zombies only.
+            return False
+
+    def device_users(self):
+        return [(i, info) for i, info in holders()
+                if i != self.slot and info.get("device", {}).get("udid") == self.device["udid"]]
+
+    def check_device_free(self):
+        users = self.device_users()
+        if users:
+            i, info = users[0]
+            fail("%s is already in use by slot %d (%s). Use a simulator of your own "
+                 "(`xcrun simctl create <name> <device type> <runtime>`) or wait for that run."
+                 % (device_label(self.device), i, describe(info, 80)))
+
+    def enqueue(self):
+        os.makedirs(WAITERS_DIR, exist_ok=True)
+        name = "%020d-%d" % (time.time_ns(), os.getpid())
+        tmp = os.path.join(WAITERS_DIR, "." + name)
+        # Lock before the ticket appears under its real name, so no one takes it for a dead waiter's.
+        self.ticket_fd = os.open(tmp, os.O_RDWR | os.O_CREAT | os.O_EXCL, 0o644)
+        fcntl.flock(self.ticket_fd, fcntl.LOCK_EX)
+        os.write(self.ticket_fd, json.dumps(self.info).encode())
+        self.ticket = os.path.join(WAITERS_DIR, name + ".lock")
+        os.rename(tmp, self.ticket)
+
+    def dequeue(self):
+        if self.ticket:
+            unlink(self.ticket)
+            self.ticket = None
+        if self.ticket_fd is not None:
+            os.close(self.ticket_fd)
+            self.ticket_fd = None
+
+    def report_wait(self, ahead, busy):
+        say("waiting for a free slot of %d (%s; %s)" % (
+            SLOTS, "%d busy" % len(busy),
+            "%d run%s ahead in the queue" % (ahead, "" if ahead == 1 else "s") if ahead else "next in the queue"))
+        for i, info in busy:
+            say("  slot %d: %s" % (i, describe(info, 100)))
+
+    def wait_for_slot(self):
+        self.enqueue()
+        mine = os.path.basename(self.ticket)
+        last_report = None
+        while True:
+            busy = holders()
+            order = [t for t, _ in serving_order(live_waiters(), busy)]
+            ahead = order.index(mine) if mine in order else 0
+            # Only the waiter whose turn it is takes a slot.
+            if not ahead:
+                for i in range(1, SLOTS + 1):
+                    fd = try_lock(slot_lock(i))
+                    if fd is not None:
+                        # take_slot() leaves the queue once the slot record names this run's session.
+                        self.slot, self.slot_fd = i, fd
+                        return
+            now = time.monotonic()
+            if last_report is None or now - last_report >= STATUS_INTERVAL:
+                self.report_wait(ahead, busy)
+                last_report = now
+            time.sleep(POLL)
+
+    def take_slot(self):
+        stale = read_json(slot_info(self.slot))
+        if stale and stale.get("booted_by_simq"):
+            # The previous holder died before shutting its device down: keep that for `simq status`.
+            os.makedirs(ORPHANS_DIR, exist_ok=True)
+            stale["died"] = "before %s" % clock(time.time())
+            write_json(os.path.join(ORPHANS_DIR, stale["device"]["udid"] + ".json"), stale)
+        self.info["started"] = time.time()
+        self.info["phase"] = "booting"
+        self.save()
+        mark_served(session_key(self.info))
+        self.dequeue()
+        waited = self.info["started"] - self.info["queued"]
+        say("got slot %d%s" % (self.slot, " after %s" % ago(self.info["queued"]) if waited >= 1 else ""))
+        self.check_device_free()
+
+    def save(self):
+        write_json(slot_info(self.slot), self.info)
+
+    def boot(self):
+        udid = self.device["udid"]
+        if FAKE:
+            say("fake device %s: skipping boot" % udid)
+            self.info["booted_by_simq"] = True
+            return
+        state = device_state(udid)
+        if state == "Shutting Down":
+            deadline = time.monotonic() + 120
+            while state == "Shutting Down" and time.monotonic() < deadline:
+                time.sleep(2)
+                state = device_state(udid)
+        if state == "Shutdown":
+            self.info["booted_by_simq"] = True
+            self.save()
+            say("booting %s" % device_label(self.device))
+        else:
+            say("%s was already %s before simq; it stays booted after the run (simq only shuts down "
+                "what it booted). If you booted it, shut it down with `xcrun simctl shutdown %s`."
+                % (device_label(self.device), state.lower(), udid))
+        start = time.monotonic()
+        self.aux = subprocess.Popen(["xcrun", "simctl", "bootstatus", udid, "-b"],
+                                    stdout=subprocess.PIPE, stderr=subprocess.STDOUT, text=True)
+        out, _ = self.aux.communicate()
+        rc, self.aux = self.aux.returncode, None
+        if rc:
+            fail("booting %s failed (simctl bootstatus exit %d):\n%s" % (device_label(self.device), rc, out.strip()))
+        say("booted in %ds" % (time.monotonic() - start))
+
+    def run_command(self):
+        self.info["phase"] = "running"
+        self.save()
+        env = dict(os.environ, SIMQ_SLOT=str(self.slot), SIMQ_DEVICE=self.device["udid"])
+        # A process group of its own, so that signals and the final cleanup reach whatever the
+        # command starts, including what outlives it. Being outside the terminal's foreground
+        # group, it would stop on reading the terminal, so it reads /dev/null instead.
+        try:
+            self.child = subprocess.Popen(self.command, env=env, preexec_fn=os.setpgrp,
+                                          stdin=subprocess.DEVNULL if os.isatty(0) else None)
+        except FileNotFoundError:
+            say("command not found: %s" % self.command[0])
+            return 127
+        except PermissionError:
+            say("command not executable: %s" % self.command[0])
+            return 126
+        while True:
+            try:
+                rc = self.child.wait(timeout=1)
+                break
+            except subprocess.TimeoutExpired:
+                if self.signal_time is not None and time.monotonic() - self.signal_time > GRACE:
+                    say("the command is still running %ds after the signal; killing it" % GRACE)
+                    self.signal_group(signal.SIGKILL)
+        return 128 - rc if rc < 0 else rc
+
+    def stop_leftovers(self):
+        """Stop what is left of the command's process group, before its device and slot go."""
+        if self.child is None:
+            return
+        self.child.poll()  # reap the command itself, so that it no longer counts
+        if not self.signal_group(0):
+            return
+        say("stopping processes the command left running")
+        self.signal_group(signal.SIGTERM)
+        deadline = time.monotonic() + LEFTOVER_GRACE
+        while time.monotonic() < deadline:
+            time.sleep(0.1)
+            self.child.poll()
+            if not self.signal_group(0):
+                return
+        say("they are still running %ds after SIGTERM; killing them" % LEFTOVER_GRACE)
+        self.signal_group(signal.SIGKILL)
+        for _ in range(20):
+            time.sleep(0.05)
+            self.child.poll()
+            if not self.signal_group(0):
+                return
+
+    def stop_aux(self):
+        if self.aux is not None and self.aux.poll() is None:
+            self.aux.terminate()
+            try:
+                self.aux.wait(timeout=10)
+            except subprocess.TimeoutExpired:
+                self.aux.kill()
+
+    def cleanup(self):
+        for s in (signal.SIGINT, signal.SIGTERM, signal.SIGHUP):
+            signal.signal(s, signal.SIG_IGN)
+        self.stop_aux()
+        self.stop_leftovers()
+        self.dequeue()
+        if self.slot is None:
+            return
+        if self.info["booted_by_simq"]:
+            self.info["phase"] = "shutting down"
+            self.save()
+            if FAKE:
+                say("fake device %s: skipping shutdown" % self.device["udid"])
+            else:
+                r = subprocess.run(["xcrun", "simctl", "shutdown", self.device["udid"]], capture_output=True, text=True)
+                if r.returncode and "current state: Shutdown" not in r.stderr:
+                    say("shutting down %s failed: %s" % (device_label(self.device), r.stderr.strip()))
+                else:
+                    say("shut down %s" % device_label(self.device))
+        unlink(slot_info(self.slot))
+        unlink(os.path.join(ORPHANS_DIR, self.device["udid"] + ".json"))
+        os.close(self.slot_fd)
+        say("released slot %d after %s" % (self.slot, ago(self.info["started"])))
+
+
+def nested_run(device, command):
+    """Inside another `simq run` for the same device, run the command directly: queueing again could deadlock."""
+    slot, held = os.environ.get("SIMQ_SLOT"), os.environ.get("SIMQ_DEVICE")
+    if not (slot and held and slot.isdigit() and is_held(slot_lock(int(slot)))):
+        return None
+    if held != device["udid"]:
+        fail("this runs inside `simq run` for %s (slot %s); a nested run for another device would wait on "
+             "the slots its parent holds. Use the same device or run it outside." % (held, slot))
+    say("already inside `simq run` for this device (slot %s); running the command directly" % slot)
+    try:
+        return subprocess.call(command)
+    except FileNotFoundError:
+        say("command not found: %s" % command[0])
+        return 127
+
+
+def cmd_run(args):
+    device_spec, command = None, None
+    i = 0
+    while i < len(args):
+        a = args[i]
+        if a == "--":
+            command = args[i + 1:]
+            break
+        if a == "--device" and i + 1 < len(args):
+            device_spec = args[i + 1]
+            i += 2
+        elif a.startswith("--device="):
+            device_spec = a.split("=", 1)[1]
+            i += 1
+        elif a.startswith("-"):
+            fail("unknown option %s\n%s" % (a, USAGE))
+        else:
+            command = args[i:]
+            break
+    if not device_spec or not command:
+        fail("run needs --device and a command\n" + USAGE)
+
+    os.makedirs(STATE_DIR, exist_ok=True)
+    device = resolve_device(device_spec)
+    rc = nested_run(device, command)
+    if rc is not None:
+        return 128 - rc if rc < 0 else rc
+
+    run = Run(device, command)
+    for s in (signal.SIGINT, signal.SIGTERM, signal.SIGHUP):
+        signal.signal(s, run.on_signal)
+    rc = EXIT_SIMQ
+    try:
+        run.check_device_free()
+        run.wait_for_slot()
+        run.take_slot()
+        run.boot()
+        rc = run.run_command()
+    except Interrupted as e:
+        rc = 128 + e.args[0]
+        say("interrupted by %s" % signal.Signals(e.args[0]).name)
+    except SystemExit as e:
+        rc = e.code if isinstance(e.code, int) else EXIT_SIMQ
+    finally:
+        run.closing = True
+        run.cleanup()
+    return rc
+
+
+# --- status --------------------------------------------------------------------------
+
+def cmd_status(args):
+    held = holders()
+    held_by_slot = dict(held)
+    print("slots (%d):" % len(slot_numbers()))
+    for i in slot_numbers():
+        info = held_by_slot.get(i)
+        if i not in held_by_slot:
+            print("  slot %d: free" % i)
+        elif not info:
+            print("  slot %d: held, holder starting" % i)
+        else:
+            print("  slot %d: pid %d, %s since %s (%s)" % (i, info["pid"], info.get("phase", "?"),
+                                                         clock(info["started"]), ago(info["started"])))
+            if info.get("session"):
+                print("    session: %s" % info["session"])
+            print("    device:  %s" % device_label(info.get("device")))
+            print("    cwd:     %s" % info.get("cwd", "?"))
+            print("    command: %s" % command_label(info.get("command")))
+    waiters = serving_order(live_waiters(), held)
+    print("waiting (%d):" % len(waiters))
+    for n, (_, info) in enumerate(waiters, 1):
+        if not info:
+            continue
+        print("  %d. pid %d, waiting since %s (%s)" % (n, info["pid"], clock(info["queued"]), ago(info["queued"])))
+        if info.get("session"):
+            print("    session: %s" % info["session"])
+        print("    device:  %s" % device_label(info.get("device")))
+        print("    cwd:     %s" % info.get("cwd", "?"))
+        print("    command: %s" % command_label(info.get("command")))
+    if FAKE:
+        print("booted simulators no slot holds: not checked (SIMQ_FAKE_DEVICE=1)")
+        return 0
+    held_udids = {info.get("device", {}).get("udid") for _, info in held}
+    orphans = orphan_records()
+    loose = [d for d in list_devices("booted") if d["udid"] not in held_udids]
+    print("booted simulators no slot holds (%d):" % len(loose))
+    for d in loose:
+        line = "  %s %s (%s)" % (d["name"], d["udid"], d["runtime"])
+        rec = orphans.get(d["udid"])
+        if rec:
+            line += " - booted by simq pid %d, which died; cwd %s" % (rec["pid"], rec.get("cwd", "?"))
+        print(line)
+    # Forget dead runs whose device has been shut down since.
+    booted = {d["udid"] for d in loose}
+    for udid in orphans:
+        if udid not in booted:
+            unlink(os.path.join(ORPHANS_DIR, udid + ".json"))
+    return 0
+
+
+# --- guard ---------------------------------------------------------------------------
+
+class Lexer:
+    """A rough shell lexer: words with quotes removed, control operators as tokens, comments
+    and heredoc bodies dropped. Command substitutions are lexed on their own into self.subs."""
+
+    OPS = sorted(["&&", "||", ";;", "|&", ";", "&", "|", "(", ")", "\n"], key=len, reverse=True)
+    REDIRS = sorted(["&>>", "&>", ">>", ">&", "<&", ">|", "<>", ">", "<"], key=len, reverse=True)
+
+    def __init__(self, text):
+        self.s = text
+        self.i = 0
+        self.subs = []
+
+    def tokens(self, until_paren=False):
+        s, out, word, depth, heredocs = self.s, [], None, 0, []
+        while self.i < len(s):
+            c = s[self.i]
+            if c == "\\":
+                nxt = s[self.i + 1:self.i + 2]
+                self.i += 2
+                if nxt != "\n":
+                    word = (word or "") + nxt
+                continue
+            if c == "'":
+                j = s.find("'", self.i + 1)
+                j = len(s) if j < 0 else j
+                word = (word or "") + s[self.i + 1:j]
+                self.i = j + 1
+                continue
+            if c == '"':
+                self.i += 1
+                word = (word or "") + self.dquote()
+                continue
+            if c == "`":
+                word = (word or "") + self.backtick()
+                continue
+            if s.startswith("$(", self.i):
+                self.i += 2
+                self.subs.append(self.tokens(until_paren=True))
+                word = (word or "") + "$(...)"
+                continue
+            if c == "#" and word is None:
+                j = s.find("\n", self.i)
+                self.i = len(s) if j < 0 else j
+                continue
+            if c in " \t\r":
+                if word is not None:
+                    out.append(word)
+                    word = None
+                self.i += 1
+                continue
+            if s.startswith("<<", self.i) and not s.startswith("<<<", self.i):
+                if word is not None:
+                    out.append(word)
+                    word = None
+                self.i += 2
+                strip = s.startswith("-", self.i)
+                self.i += 1 if strip else 0
+                heredocs.append((self.delimiter(), strip))
+                continue
+            op = next((o for o in self.REDIRS + self.OPS if s.startswith(o, self.i)), None)
+            if op is None:
+                word = (word or "") + c
+                self.i += 1
+                continue
+            if word is not None:
+                out.append(word)
+                word = None
+            self.i += len(op)
+            if op == "(":
+                depth += 1
+            elif op == ")":
+                if until_paren and depth == 0:
+                    return out
+                depth -= 1
+            out.append(op)
+            if op == "\n" and heredocs:
+                self.skip_heredocs(heredocs)
+                heredocs = []
+        if word is not None:
+            out.append(word)
+        return out
+
+    def dquote(self):
+        s, buf = self.s, ""
+        while self.i < len(s) and s[self.i] != '"':
+            c = s[self.i]
+            if c == "\\" and self.i + 1 < len(s):
+                buf += s[self.i + 1] if s[self.i + 1] != "\n" else ""
+                self.i += 2
+            elif s.startswith("$(", self.i):
+                self.i += 2
+                self.subs.append(self.tokens(until_paren=True))
+                buf += "$(...)"
+            elif c == "`":
+                buf += self.backtick()
+            else:
+                buf += c
+                self.i += 1
+        self.i += 1
+        return buf
+
+    def backtick(self):
+        j = self.s.find("`", self.i + 1)
+        j = len(self.s) if j < 0 else j
+        sub = Lexer(self.s[self.i + 1:j])
+        self.subs.append(sub.tokens())
+        self.subs.extend(sub.subs)
+        self.i = j + 1
+        return "`...`"
+
+    def delimiter(self):
+        s = self.s
+        while self.i < len(s) and s[self.i] in " \t":
+            self.i += 1
+        word = ""
+        while self.i < len(s) and s[self.i] not in " \t\n;&|()<>":
+            c = s[self.i]
+            if c in "'\"":
+                j = s.find(c, self.i + 1)
+                j = len(s) if j < 0 else j
+                word += s[self.i + 1:j]
+                self.i = j + 1
+            elif c == "\\":
+                word += s[self.i + 1:self.i + 2]
+                self.i += 2
+            else:
+                word += c
+                self.i += 1
+        return word
+
+    def skip_heredocs(self, heredocs):
+        s = self.s
+        for delim, strip in heredocs:
+            while self.i < len(s):
+                j = s.find("\n", self.i)
+                j = len(s) if j < 0 else j
+                line = s[self.i:j]
+                self.i = j + 1
+                if (line.lstrip("\t") if strip else line) == delim:
+                    break
+
+
+ASSIGNMENT = re.compile(r"^[A-Za-z_][A-Za-z0-9_]*=")
+RESERVED = {"if", "then", "else", "elif", "fi", "do", "done", "while", "until", "case", "esac", "{", "}", "!", "in"}
+SHELLS = {"bash", "sh", "zsh", "dash", "ksh"}
+# Options that take a value, per wrapper; any other option is a flag.
+WRAPPERS = {
+    "env": {"-u", "-P", "-S", "-C"}, "command": set(), "exec": {"-a"}, "builtin": set(), "nohup": set(),
+    "time": set(), "sudo": {"-u", "-g", "-C", "-D", "-h", "-p", "-U"}, "nice": {"-n"},
+    "caffeinate": {"-t", "-w"}, "arch": set(), "stdbuf": {"-i", "-o", "-e"},
+    "xcrun": {"-sdk", "--sdk", "-toolchain", "--toolchain"},
+    "xargs": {"-I", "-J", "-L", "-n", "-P", "-s", "-E", "-d", "-R", "-S"},
+    "timeout": {"-s", "-k", "--signal", "--kill-after"}, "gtimeout": {"-s", "-k", "--signal", "--kill-after"},
+}
+XCODEBUILD_VALUE_OPTS = {
+    "-project", "-workspace", "-target", "-scheme", "-configuration", "-arch", "-sdk", "-toolchain",
+    "-destination", "-destination-timeout", "-xcconfig", "-derivedDataPath", "-resultBundlePath",
+    "-resultBundleVersion", "-resultStreamPath", "-testPlan", "-only-testing", "-skip-testing",
+    "-only-test-configuration", "-skip-test-configuration", "-xctestrun", "-testProductsPath",
+    "-testLanguage", "-testRegion", "-enableCodeCoverage", "-enableAddressSanitizer",
+    "-enableThreadSanitizer", "-enableUndefinedBehaviorSanitizer", "-parallel-testing-enabled",
+    "-parallel-testing-worker-count", "-maximum-parallel-testing-workers",
+    "-maximum-concurrent-test-device-destinations", "-maximum-concurrent-test-simulator-destinations",
+    "-test-timeouts-enabled", "-default-test-execution-time-allowance",
+    "-maximum-test-execution-time-allowance", "-test-iterations", "-test-repetition-relaunch-enabled",
+    "-collect-test-diagnostics", "-jobs", "-archivePath", "-exportPath", "-exportOptionsPlist",
+    "-localizationPath", "-exportLanguage", "-packageCachePath", "-clonedSourcePackagesDirPath",
+    "-scmProvider", "-authenticationKeyPath", "-authenticationKeyID", "-authenticationKeyIssuerID",
+    "-test-enumeration-style", "-test-enumeration-format", "-test-enumeration-output-path",
+}
+
+
+def strip_prefix(words):
+    """Drop what runs before the real command: reserved words, VAR=value, and wrappers like env or xcrun."""
+    i = 0
+    while i < len(words):
+        w = words[i]
+        base = os.path.basename(w)
+        if w in RESERVED or ASSIGNMENT.match(w):
+            i += 1
+        elif base in WRAPPERS:
+            value_opts = WRAPPERS[base]
+            i += 1
+            while i < len(words) and (words[i].startswith("-") or (base == "env" and ASSIGNMENT.match(words[i]))):
+                if base == "xcrun" and words[i] in ("-f", "--find"):
+                    return []  # only prints a tool's path
+                i += 2 if words[i] in value_opts else 1
+            if base in ("timeout", "gtimeout"):
+                i += 1  # the duration
+        else:
+            break
+    return words[i:]
+
+
+def check_command(words, depth):
+    """What a simple command does that needs `simq run`, or None."""
+    words = strip_prefix(words)
+    if not words:
+        return None
+    # Only the command name decides: `simq run -- xcodebuild test` is simq's business.
+    cmd, args = os.path.basename(words[0]), words[1:]
+    if cmd == "xcodebuild":
+        actions, destinations, i = [], [], 0
+        while i < len(args):
+            a = args[i]
+            if a in XCODEBUILD_VALUE_OPTS:
+                if a == "-destination" and i + 1 < len(args):
+                    destinations.append(args[i + 1])
+                i += 2
+                continue
+            if not a.startswith("-") and not ASSIGNMENT.match(a):
+                actions.append(a)
+            i += 1
+        hit = [a for a in actions if a in ("test", "test-without-building")]
+        # A Mac destination runs no simulator.
+        if hit and not (destinations and all("platform=macOS" in d for d in destinations)):
+            return "xcodebuild %s" % hit[0]
+        return None
+    if cmd == "simctl":
+        while args and args[0].startswith("--"):
+            args = args[2:] if args[0] == "--set" else args[1:]
+        if args[:1] == ["boot"]:
+            return "simctl boot"
+        if args[:1] == ["bootstatus"] and "-b" in args[1:]:
+            return "simctl bootstatus -b"
+        return None
+    if cmd in SHELLS and depth < 4:
+        for j, a in enumerate(args):
+            if not a.startswith("-"):
+                break
+            if a != "--" and "c" in a[1:] and not a.startswith("--"):
+                scripts = [b for b in args[j + 1:] if not b.startswith("-")]
+                return check_text(scripts[0], depth + 1) if scripts else None
+        return None
+    if cmd == "eval" and depth < 4:
+        return check_text(" ".join(args), depth + 1)
+    return None
+
+
+def check_tokens(tokens, depth):
+    hits, words, skip = [], [], False
+    for t in tokens + ["\n"]:
+        if t in Lexer.OPS:
+            hit = check_command(words, depth) if words else None
+            if hit:
+                hits.append(hit)
+            words = []
+        elif skip:
+            skip = False
+        elif t in Lexer.REDIRS:
+            skip = True
+        else:
+            words.append(t)
+    return hits
+
+
+def check_text(text, depth=0):
+    """The first thing in a shell command that must go through `simq run`, or None."""
+    lexer = Lexer(text)
+    tokens = lexer.tokens()
+    hits = check_tokens(tokens, depth)
+    for sub in lexer.subs:
+        hits += check_tokens(sub, depth)
+    return hits[0] if hits else None
+
+
+GUARD_MESSAGE = """simq: refused `{hit}` outside `simq run`. On this Mac, simulator boots and simulator test runs go through simq, the machine-wide queue that caps how many simulators run at once. Wrap the whole command:
+
+  {simq} run --device <udid> -- <command>
+
+- simq boots the device before the command and shuts it down after, so leave out `simctl boot` / `bootstatus -b`, and point xcodebuild at the same device: -destination 'id=<udid>' (the command also gets it as $SIMQ_DEVICE).
+- Create one simulator for your session and reuse it for every run: a new one boots slower and loads the machine for minutes with its first-boot setup.
+- Run it with run_in_background: true and wait for the completion notice: waiting for a slot can take longer than the Bash tool's 10-minute limit. Don't poll.
+- `{simq} status` shows who holds the slots and who is waiting."""
+
+
+def cmd_guard(args):
+    try:
+        payload = json.load(sys.stdin)
+        command = payload.get("tool_input", {}).get("command") or ""
+        hit = check_text(command) if payload.get("tool_name", "Bash") == "Bash" else None
+    except Exception:
+        return 0  # never get in the way because of a hook bug
+    if not hit:
+        return 0
+    print(GUARD_MESSAGE.format(hit=hit, simq=SIMQ_DISPLAY), file=sys.stderr)
+    return 2
+
+
+USAGE = """usage:
+  simq run --device <udid|name> -- <command...>
+  simq status
+  simq guard          PreToolUse hook body: hook JSON on stdin
+environment: SIMQ_SLOTS (default 2), SIMQ_STATUS_INTERVAL (seconds, default 60), SIMQ_FAKE_DEVICE=1 (tests),
+  SIMQ_SESSION, else CLAUDE_CODE_SESSION_ID (set by Claude Code): runs take turns per session,
+  SIMQ_COMMAND (how the guard's refusal message writes the simq command)"""
+
+
+def main(argv):
+    if not argv or argv[0] in ("-h", "--help", "help"):
+        print(USAGE)
+        return 0 if argv else EXIT_SIMQ
+    sub, args = argv[0], argv[1:]
+    if sub == "run":
+        return cmd_run(args)
+    if sub == "status":
+        return cmd_status(args)
+    if sub == "guard":
+        return cmd_guard(args)
+    say("unknown command %s\n%s" % (sub, USAGE))
+    return EXIT_SIMQ
+
+
+if __name__ == "__main__":
+    sys.exit(main(sys.argv[1:]))
