@@ -88,8 +88,8 @@ Verify complete installed payloads, not just command success. Claude Code alone 
 `.claude/skills/`. With both agents, the CLI keeps one copy in `.agents/skills/` and Claude Code's
 entry is a relative link to it. Both targets also get a `skills-lock.json` in their root. In the
 same shell, check exact names, check that payloads contain no links, and compare all files
-including `LICENSE`, `SKILL.md`, `agents/openai.yaml` and supporting resources. Every command
-below must succeed:
+including `LICENSE`, `SKILL.md`, `agents/openai.yaml` and supporting resources, and that bundled
+scripts stay executable. Every command below must succeed:
 
 ```sh
 installed_names() {
@@ -106,6 +106,10 @@ for skill_name in $public_names; do
   test "$(readlink "$all_target/.claude/skills/$skill_name")" = \
     "../../.agents/skills/$skill_name"
   diff -r "$skill_source/skills/$skill_name" "$all_target/.agents/skills/$skill_name"
+done
+# diff -r compares content only: check that scripts keep their executable bit.
+for script in $(git -C "$skill_source" ls-files -s skills | awk '$1 == "100755" {print $4}'); do
+  test -x "$all_target/.agents/$script"
 done
 ```
 
