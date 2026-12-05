@@ -9,6 +9,7 @@ import yaml
 
 ROOT = Path(__file__).resolve().parents[1]
 PUBLIC_SKILLS = {
+    "agent-guard",
     "app-icon-design",
     "apple-signing-workflow",
     "context-diet",

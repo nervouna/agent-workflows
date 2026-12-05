@@ -30,6 +30,7 @@ body:
     attributes:
       label: Part
       options:
+        - agent-guard
         - app-icon-design
         - apple-signing-workflow
         - context-diet

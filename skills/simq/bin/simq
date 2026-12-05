@@ -331,8 +331,7 @@ def resolve_device(spec):
     devices = list_devices()
     found = [d for d in devices if d["udid"].lower() == spec.lower()] or [d for d in devices if d["name"] == spec]
     if not found:
-        fail("no simulator is called %r. List them with `xcrun simctl list devices`, or create your own with "
-             "`xcrun simctl create <name> <device type> <runtime>`." % spec)
+        fail("no simulator is called %r. List them with `xcrun simctl list devices available`." % spec)
     if len(found) > 1:
         fail("%d simulators are called %r; pass a UDID instead: %s"
              % (len(found), spec, ", ".join("%s (%s)" % (d["udid"], d["runtime"]) for d in found)))
@@ -406,8 +405,8 @@ class Run:
         users = self.device_users()
         if users:
             i, info = users[0]
-            fail("%s is already in use by slot %d (%s). Use a simulator of your own "
-                 "(`xcrun simctl create <name> <device type> <runtime>`) or wait for that run."
+            fail("%s is already in use by slot %d (%s). Use another existing simulator "
+                 "(`xcrun simctl list devices available`) or wait for that run."
                  % (device_label(self.device), i, describe(info, 80)))
 
     def enqueue(self):
@@ -978,7 +977,7 @@ GUARD_MESSAGE = """simq: refused `{hit}` outside `simq run`. On this Mac, simula
   {simq} run --device <udid> -- <command>
 
 - simq boots the device before the command and shuts it down after, so leave out `simctl boot` / `bootstatus -b`, and point xcodebuild at the same device: -destination 'id=<udid>' (the command also gets it as $SIMQ_DEVICE).
-- Create one simulator for your session and reuse it for every run: a new one boots slower and loads the machine for minutes with its first-boot setup.
+- Pick one existing simulator for your session (`xcrun simctl list devices available`) and reuse it for every run. Don't create new ones: a new simulator boots slower, loads the machine for minutes with its first-boot setup, and stays on disk afterwards.
 - Run it with run_in_background: true and wait for the completion notice: waiting for a slot can take longer than the Bash tool's 10-minute limit. Don't poll.
 - `{simq} status` shows who holds the slots and who is waiting."""
 

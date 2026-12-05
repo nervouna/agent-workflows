@@ -4,6 +4,7 @@
 
 | 技能 | 用途 | 使用前提 |
 | --- | --- | --- |
+| [agent-guard](agent-guard/SKILL.md) | Claude Code、Codex、Antigravity 和 Pi 共用的命令前置检查：拒绝 worktree 里不带 `-derivedDataPath` 的 xcodebuild、`simctl create`、配置文件的备份副本和不经 simq 的模拟器测试，每次拒绝都给出替代命令；默认观察模式，只记录不拦截 | Python 3.9+、Git；`simq` 规则需要同时安装 simq 技能；`bin/agent-guard install` 预览并写入三个 agent 的全局 hook 配置，写入前须征得用户同意；Codex 的新 hook 要用户在 `/hooks` 里信任后才运行；Pi 通过技能自带的扩展接入 |
 | [app-icon-design](app-icon-design/SKILL.md) | 探索、制作和集成应用图标，包括编写、渲染和接入 Icon Composer 文档（`.icon`） | 图片生成能力或现有素材；Apple 图标流程需要 macOS 和 Xcode 26 以上（`bin/icon-render` 用 Xcode 自带的 `ictool` 和 `actool`）；Icon Composer 应用和 GUI 自动操作是可选的 |
 | [apple-signing-workflow](apple-signing-workflow/SKILL.md) | 检查 Apple 构建、签名、描述文件及成品身份 | macOS、对应 Xcode 工具；实际签名需要用户自己的账号、证书和适用描述文件，团队从项目和用户要求确定 |
 | [context-diet](context-diet/SKILL.md) | 审计面向 agent 的指令、技能和文档，把能机械检查的要求转成 lint、类型和测试，再对剩余文本做预先登记的盲测消融，删掉没通过规则的部分 | Git、Python 3.9+；消融需要能无头运行全新会话的 agent CLI（`references/runners.md` 有 Claude Code 和 Codex 的写法，Codex 隔离用户级指令要另设 `HOME`/`CODEX_HOME`），以及另一个模型做评审；每组实验是十几次完整 agent 会话，开跑前须征得用户同意 |
