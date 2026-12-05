@@ -17,6 +17,7 @@ PUBLIC_SKILLS = {
     "orchestrate",
     "project-memory",
     "python-workflow",
+    "repo-storefront",
     "review-and-merge-branch",
 }
 

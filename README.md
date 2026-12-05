@@ -32,6 +32,7 @@ The repository's `AGENTS.md` holds the rules coding agents follow here: treat `~
 | [orchestrate](skills/orchestrate/SKILL.md) | Runs a project as orchestrator through GitHub: issues as specs, one isolated implementer agent and one PR per issue, review by re-running the acceptance commands, then merge and release. Adapters for Claude Code, Codex, Antigravity and Pi |
 | [project-memory](skills/project-memory/SKILL.md) | Keeps durable project constraints and decisions in `.codex/project-memory.md`, so they travel with the repository |
 | [python-workflow](skills/python-workflow/SKILL.md) | Handles Python interpreters, dependencies and tests with uv and mise on macOS |
+| [repo-storefront](skills/repo-storefront/SKILL.md) | Makes public GitHub repositories presentable to visitors: audits community files and settings, then on approval rewrites the README top, adds SECURITY.md, CONTRIBUTING.md and issue forms, takes and frames screenshots, and delivers one PR per repository |
 | [review-and-merge-branch](skills/review-and-merge-branch/SKILL.md) | Reviews a committed local branch in independent rounds, fixes P0/P1 blockers, and merges it locally after a GO verdict; it does not push unless asked |
 
 Read a skill's `SKILL.md` before installing it, to check that its permissions and environment fit yours. The [catalog](skills/README.md) lists each skill's prerequisites.
