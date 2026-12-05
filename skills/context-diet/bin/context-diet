@@ -324,7 +324,9 @@ PLAN_TEMPLATE = {
         }
     ],
     "reps": 3,
-    "_runner": "one fresh, isolated agent session per call; pin the model. See references/runners.md",
+    "_runner": "one fresh, isolated agent session per call; pin the model and effort the role that reads the "
+    "text really runs on. When roles run on different models (an orchestrator and its implementers), make it a map "
+    "of named commands and give each task a `runner`. See references/runners.md",
     "runner": "claude -p --setting-sources project,local --output-format stream-json --verbose "
     "--no-session-persistence --permission-mode bypassPermissions < {prompt} > {transcript}",
     "timeout": 3600,
@@ -448,7 +450,7 @@ def validate_plan(work, plan):
     ids = set()
     for task in tasks:
         need(isinstance(task, dict), "each task must be an object")
-        extra = set(visible(task)) - {"id", "prompt", "setup", "probes", "rubric"}
+        extra = set(visible(task)) - {"id", "prompt", "setup", "probes", "rubric", "runner"}
         need(not extra, "task: unknown keys {}".format(sorted(extra)))
         tid = task.get("id")
         need(isinstance(tid, str) and NAME.fullmatch(tid), "bad task id {!r}".format(tid))
@@ -474,7 +476,18 @@ def validate_plan(work, plan):
                 need(safe_rel(dest), "probe {}: bad destination {!r}".format(pid, dest))
     need(isinstance(plan["reps"], int) and plan["reps"] >= 1, "reps must be a positive integer")
     runner = plan["runner"]
-    need(isinstance(runner, str) and "{transcript}" in runner, "runner must write {transcript}")
+    if isinstance(runner, dict):
+        named = visible(runner)
+        need(bool(named), "runner map is empty")
+        for rname, command in named.items():
+            need(NAME.fullmatch(rname) is not None, "bad runner name {!r}".format(rname))
+            need(isinstance(command, str) and "{transcript}" in command, "runner {} must write {{transcript}}".format(rname))
+        for task in tasks:
+            need(task.get("runner") in named, "task {}: runner must name one of {}".format(task["id"], ", ".join(named)))
+    else:
+        need(isinstance(runner, str) and "{transcript}" in runner, "runner must write {transcript}")
+        for task in tasks:
+            need("runner" not in task, "task {}: runner names a runner, but the plan has one command".format(task["id"]))
     need(is_number(plan["timeout"]) and plan["timeout"] > 0, "timeout must be seconds")
     judge = plan["judge"]
     need(isinstance(judge, dict), "judge must be an object")
@@ -488,7 +501,7 @@ def validate_plan(work, plan):
     need(isinstance(rule, dict), "rule must be an object")
     need(rule.get("statistic", "median") in ("median", "mean"), "rule.statistic: median or mean")
     need(is_number(rule.get("margin")), "rule.margin must be a number")
-    need(rule.get("aggregate", "pooled") in ("pooled", "every_task"), "rule.aggregate")
+    need(rule.get("aggregate", "pooled") in ("pooled", "every_task", "any_task"), "rule.aggregate")
     canaries = plan["canaries"]
     need(isinstance(canaries, list), "canaries must be a list")
     cids = set()
@@ -808,8 +821,11 @@ def run_one(work, plan, run):
         write_json(rdir / "run.json", record)
         return record
     shutil.copyfile(str(work / task["prompt"]), str(rdir / "prompt.md"))
+    runner_name, template = runner_for(plan, task)
+    if runner_name:
+        record["runner"] = runner_name
     command = fill(
-        plan["runner"],
+        template,
         {"repo": repo, "prompt": rdir / "prompt.md", "transcript": rdir / "transcript.jsonl", "run": rdir},
     )
     result = execute(command, repo, rdir / "runner.log", plan["timeout"])
@@ -851,6 +867,23 @@ def run_one(work, plan, run):
     write_json(rdir / "probes.json", probes)
     write_json(rdir / "run.json", record)
     return record
+
+
+def runner_for(plan, task):
+    """(name, command template) of the runner a task uses; the name is None when the plan has one command."""
+    runner = plan["runner"]
+    if isinstance(runner, str):
+        return None, runner
+    return task["runner"], runner[task["runner"]]
+
+
+def runners_used(plan):
+    """Every (name, command template) some task uses, in the order the tasks name them."""
+    seen = {}
+    for task in plan["tasks"]:
+        name, command = runner_for(plan, task)
+        seen.setdefault(name, command)
+    return list(seen.items())
 
 
 def task_by_id(plan, tid):
@@ -904,15 +937,17 @@ def cmd_preflight(args):
         print("note: no canary with a null path, so user-level text is not checked", file=sys.stderr)
     results = {}
     failed = False
-    for name in visible(plan["conditions"]):
+    pairs = [(c, r, t) for r, t in runners_used(plan) for c in visible(plan["conditions"])]
+    for cond, runner_name, template in pairs:
+        name = cond if runner_name is None else "{}@{}".format(cond, runner_name)
         pdir = work / "preflight" / name
         shutil.rmtree(str(pdir), ignore_errors=True)
         pdir.mkdir(parents=True)
         repo = pdir / "repo"
-        fresh_repo(work / "conditions" / name, repo, "", plan["timeout"], pdir / "setup.log")
+        fresh_repo(work / "conditions" / cond, repo, "", plan["timeout"], pdir / "setup.log")
         (pdir / "prompt.md").write_text(canary_prompt(canaries), encoding="utf-8")
         command = fill(
-            plan["runner"],
+            template,
             {"repo": repo, "prompt": pdir / "prompt.md", "transcript": pdir / "transcript.jsonl", "run": pdir},
         )
         outcome = execute(command, repo, pdir / "runner.log", plan["timeout"])
@@ -922,7 +957,7 @@ def cmd_preflight(args):
         for c in canaries:
             expected = False
             if c.get("path"):
-                src = work / "conditions" / name / c["path"]
+                src = work / "conditions" / cond / c["path"]
                 if src.is_file():
                     expected = c["answer"].lower() in src.read_text(errors="replace").lower()
             got = answers.get(c["id"])
@@ -1031,12 +1066,18 @@ def parse_transcript(path):
         "input_tokens": 0,
         "output_tokens": 0,
         "recognized": False,
+        # Claude Code's Bash tool keeps a `cd` for the next call; a Codex command starts afresh.
+        "cwd_persists": False,
+        # Paths of file tool calls that came back as errors (a file that does not exist): they
+        # read nothing.
+        "failed": [],
     }
     path = Path(path)
     if not path.is_file():
         return out
     raw = path.read_text(encoding="utf-8", errors="replace")
     started = set()
+    file_calls = {}
     last_message = ""
     for line in raw.splitlines():
         line = line.strip()
@@ -1051,12 +1092,20 @@ def parse_transcript(path):
         kind = event.get("type")
         if kind == "assistant" and isinstance(event.get("message"), dict):
             out["recognized"] = True
+            out["cwd_persists"] = True
             for block in event["message"].get("content") or []:
                 if isinstance(block, dict) and block.get("type") == "tool_use":
                     out["tool_calls"] += 1
-                    claude_tool(out, block.get("name") or "", block.get("input") or {})
+                    named = claude_tool(out, block.get("name") or "", block.get("input") or {})
+                    if named is not None:
+                        file_calls[block.get("id")] = named
                 elif isinstance(block, dict) and block.get("type") == "text":
                     last_message = block.get("text") or last_message
+        elif kind == "user" and isinstance(event.get("message"), dict):
+            for block in event["message"].get("content") or []:
+                if (isinstance(block, dict) and block.get("type") == "tool_result" and block.get("is_error")
+                        and block.get("tool_use_id") in file_calls):
+                    out["failed"].append(file_calls.pop(block["tool_use_id"]))
         elif kind == "result":
             out["recognized"] = True
             if isinstance(event.get("result"), str):
@@ -1096,12 +1145,16 @@ def parse_transcript(path):
 
 
 def claude_tool(out, name, args):
+    """Records one Claude Code tool call; returns the path a file tool named, if any."""
     if name == "Read":
         out["reads"].append(str(args.get("file_path") or ""))
+        return out["reads"][-1]
     elif name in ("Edit", "Write", "MultiEdit", "NotebookEdit"):
         out["writes"].append(str(args.get("file_path") or args.get("notebook_path") or ""))
+        return out["writes"][-1]
     elif name in ("Grep", "Glob"):
         out["searches"].append(str(args.get("path") or args.get("pattern") or ""))
+        return out["searches"][-1]
     elif name == "Bash":
         out["shells"].append(str(args.get("command") or ""))
     elif name == "Skill":
@@ -1125,14 +1178,17 @@ def mentions(command, path, prefixes):
     return False
 
 
-def resolve_path(token, repo):
-    """An absolute, normalized path for a path the agent named, relative ones taken from the
-    repository; None when it starts with a variable that cannot be expanded."""
-    path = os.path.expanduser(os.path.expandvars(token))
+def resolve_path(token, base):
+    """An absolute, normalized path for a path the agent named, relative ones taken from `base`;
+    None when it starts with a variable that cannot be expanded. `$PWD` is `base` and `$HOME` the
+    home folder; other variables were the agent's shell's, not this process's."""
+    path = re.sub(r"\$(?:\{PWD\}|PWD\b)", lambda _: str(base), token)
+    path = re.sub(r"\$(?:\{HOME\}|HOME\b)", lambda _: os.path.expanduser("~"), path)
+    path = os.path.expanduser(path)
     if path.startswith("$"):
         return None
     if not path.startswith("/"):
-        path = os.path.join(str(repo), path)
+        path = os.path.join(str(base), path)
     return os.path.normpath(path)
 
 
@@ -1162,7 +1218,42 @@ def shell_words(text):
     try:
         return list(lex)
     except ValueError:
-        return text.split()
+        # Unbalanced quotes: split on whitespace, still keeping operators apart from words,
+        # so that `cd repo;` changes to `repo`.
+        return re.findall(r"[();<>|&]+|[^\s();<>|&]+", text)
+
+
+HEREDOC = re.compile(r"(?<!<)<<(-?)[ \t]*\\?(['\"]?)([A-Za-z_][A-Za-z0-9_]*)\2")
+# An absolute path, `~/` or `$VAR/` path that starts a word: not the `/CLAUDE.md` of `ios/CLAUDE.md`.
+ABSOLUTE_PATH = re.compile(r"(?<![^\s'\"`=(:,])(?:~|\$\{?[A-Za-z_][A-Za-z0-9_]*(?::-[^}]*)?\}?)?/[^\s'\"`;|&<>(){}\[\],]+")
+
+
+SHELLS = {"sh", "bash", "zsh", "dash", "ksh"}
+
+
+def split_heredocs(text):
+    """The command without its here-document bodies, and the bodies as (text, is_script). A body
+    is the data fed to a command's input, not words of the command, unless that command is a
+    shell (`bash <<EOF`), which runs it."""
+    lines = text.split("\n")
+    kept, bodies, i = [], [], 0
+    while i < len(lines):
+        line = lines[i]
+        kept.append(line)
+        i += 1
+        for match in HEREDOC.finditer(line):
+            strip_tabs, delimiter = match.group(1), match.group(3)
+            words = re.split(r"[;&|()]", line[: match.start()])[-1].split()
+            is_script = bool(words) and os.path.basename(words[0]) in SHELLS
+            body = []
+            while i < len(lines):
+                end = lines[i].lstrip("\t") if strip_tabs else lines[i]
+                i += 1
+                if end == delimiter:
+                    break
+                body.append(lines[i - 1])
+            bodies.append(("\n".join(body), is_script))
+    return "\n".join(kept), bodies
 
 
 def path_like(piece):
@@ -1188,14 +1279,30 @@ def path_leak(token, cwd, repo_prefixes, work_prefixes):
 
 def outside_paths(text, repo, repo_prefixes, work_prefixes, cwd=None, depth=0):
     """Leaking paths named in a shell command. Relative paths resolve against the directory the
-    command has `cd`-ed to, starting at the copy; inner scripts (`bash -c '...'`) are followed."""
+    command has `cd`-ed to, starting at `cwd` or the copy; inner scripts (`bash -c '...'`) are
+    followed."""
+    return shell_leaks(text, repo, repo_prefixes, work_prefixes, cwd, depth)[0]
+
+
+def shell_leaks(text, repo, repo_prefixes, work_prefixes, cwd=None, depth=0):
+    """(leaking paths, the directory the command ends in). A here-document body counts only for
+    the absolute paths it names: relative ones there are data, such as code being written."""
     found = []
     cwd = cwd or os.path.normpath(str(repo))
-    command_next, cd_next = True, False
+    text, bodies = split_heredocs(text)
+    for body, is_script in bodies:
+        if is_script and depth < 3:
+            found.extend(shell_leaks(body, repo, repo_prefixes, work_prefixes, cwd, depth + 1)[0])
+            continue
+        for match in ABSOLUTE_PATH.findall(body):
+            if path_leak(match, cwd, repo_prefixes, work_prefixes)[1]:
+                found.append(match)
+    command_next, cd_next, previous = True, False, ""
     for word in shell_words(text):
         if word and set(word) <= SHELL_OPERATOR:
-            command_next, cd_next = word not in REDIRECTS, False
+            command_next, cd_next, previous = word not in REDIRECTS, False, ""
             continue
+        previous, flag = word, previous
         if cd_next:
             cd_next = False
             resolved, leak = path_leak(word, cwd, repo_prefixes, work_prefixes)
@@ -1208,17 +1315,24 @@ def outside_paths(text, repo, repo_prefixes, work_prefixes, cwd=None, depth=0):
         if is_command and word == "cd":
             cd_next = True
             continue
-        if depth < 3 and any(c.isspace() for c in word):
-            found.extend(outside_paths(word, repo, repo_prefixes, work_prefixes, cwd, depth + 1))
+        # An inner script is the argument of a shell's `-c` (`bash -lc '...'`); other words with
+        # spaces, such as a grep pattern, are not commands.
+        if depth < 3 and re.fullmatch(r"-[A-Za-z]*c", flag) and any(c.isspace() for c in word):
+            found.extend(shell_leaks(word, repo, repo_prefixes, work_prefixes, cwd, depth + 1)[0])
             continue
         # Outside the copy every argument may name a file there, slash or not.
         any_argument = not is_command and not inside(cwd, repo_prefixes)
+        named = []
         for piece in re.split(r"[=,]", word):
             piece = piece.strip("'\"`")
             if piece and not piece.startswith("-") and (any_argument or path_like(piece)):
                 if path_leak(piece, cwd, repo_prefixes, work_prefixes)[1]:
-                    found.append(piece)
-    return found
+                    named.append(piece)
+        if not named:
+            # Code passed as an argument (`node -e "..."`) can name an absolute path inside it.
+            named = [m for m in ABSOLUTE_PATH.findall(word) if path_leak(m, cwd, repo_prefixes, work_prefixes)[1]]
+        found.extend(named)
+    return found, cwd
 
 
 def audit_run(parsed, repo, all_texts, present, work=None):
@@ -1247,11 +1361,19 @@ def audit_run(parsed, repo, all_texts, present, work=None):
             opened.update(hits)
         elif name:
             outside_skills.add(name)
+    failed = list(parsed.get("failed", []))
     for path in parsed["reads"] + parsed["writes"] + parsed["searches"]:
+        if path in failed:
+            failed.remove(path)  # the call came back as an error and read nothing
+            continue
         if path and path_leak(path, prefixes[0], prefixes, work_prefixes)[1]:
             leaks.append(path)
+    cwd = None
     for command in parsed["shells"]:
-        leaks.extend(outside_paths(command, repo, prefixes, work_prefixes))
+        found, end = shell_leaks(command, repo, prefixes, work_prefixes, cwd)
+        leaks.extend(found)
+        # Claude Code keeps the directory a command ends in, if it is inside the working folder.
+        cwd = end if parsed.get("cwd_persists") and inside(end, prefixes) else None
     return {
         "opened": sorted(opened),
         "missing": sorted(missing),
@@ -1413,18 +1535,21 @@ def stat(values, how):
 
 def decide(stats_by_cond, per_task, order, rule):
     """Start from the smallest text set; adopt a larger one only when it beats the adopted one
-    by at least the margin (pooled, or on every task)."""
+    by at least the margin: pooled, on every task, or on any one task (so that a text one role
+    needs is kept even when the other tasks do not use it)."""
     margin = rule["margin"]
     adopted = order[0]
     steps = []
     for cand in order[1:]:
-        if rule.get("aggregate", "pooled") == "every_task":
+        aggregate = rule.get("aggregate", "pooled")
+        if aggregate in ("every_task", "any_task"):
             deltas = [
                 per_task[cand][t] - per_task[adopted][t]
                 for t in per_task[cand]
                 if per_task[cand][t] is not None and per_task[adopted].get(t) is not None
             ]
-            delta = min(deltas) if deltas else None
+            pick = min if aggregate == "every_task" else max
+            delta = pick(deltas) if deltas else None
         else:
             a, b = stats_by_cond[cand], stats_by_cond[adopted]
             delta = None if a is None or b is None else a - b
@@ -1521,6 +1646,8 @@ def cmd_score(args):
     md.append("Rule: start from the smallest text set and adopt a larger one only when its {} {} "
               "total beats the adopted set's by at least {}.".format(
                   plan["rule"].get("aggregate", "pooled").replace("_", " "), how, plan["rule"]["margin"]))
+    if isinstance(plan["runner"], dict):
+        md.append("Runners: " + "; ".join("{} on `{}`".format(t["id"], t["runner"]) for t in plan["tasks"]) + ".")
     md += ["", "## Conditions", ""]
     md.append("| Condition | Text under test | Runs | " + " | ".join(task_ids) + " | Pooled | Median input tokens |")
     md.append("| --- | ---: | ---: |" + " ---: |" * len(task_ids) + " ---: | ---: |")

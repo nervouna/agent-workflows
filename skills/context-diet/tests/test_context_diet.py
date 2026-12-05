@@ -236,6 +236,57 @@ class Transcripts(unittest.TestCase):
         self.assertEqual(audit["leaks"], ["/w/base/AGENTS.md"])
         self.assertEqual(audit["opened"], ["docs/a.md"])
 
+    def test_heredoc_bodies_and_unbalanced_quotes_are_not_paths(self):
+        repo, prefixes, work = "/w/runs/x/repo", ["/w/runs/x/repo"], ["/w"]
+
+        def leaks(command):
+            return cd.outside_paths(command, repo, prefixes, work)
+
+        script = "cd /w/runs/x/repo; python3 - <<'EOF'\n# the caller's run\ns = open('src/runs.ts').read()\ns = s.replace('../runs.ts', '../bots/store.ts')\nEOF\nnode --test"
+        self.assertEqual(leaks(script), [])
+        self.assertEqual(leaks("cat > fixtures/a.json <<EOF\n{\"id\": 1, \"title\": \"x\"}\nEOF"), [])
+        self.assertEqual(leaks("cd /w/runs/x/repo; echo it's done; cat notes.md"), [])
+        self.assertEqual(leaks("python3 - <<'EOF'\nprint(open('/w/base/AGENTS.md').read())\nEOF"), ["/w/base/AGENTS.md"])
+        self.assertEqual(leaks("cat <<<x\ncat ../../../base/AGENTS.md"), ["../../../base/AGENTS.md"])
+        self.assertEqual(leaks("cat <<<'../plan.json'"), ["../plan.json"])
+        self.assertEqual(leaks('cd "$PWD"; grep -n "a\\|b" src/a.ts'), [])
+        self.assertEqual(leaks('grep -n "RunRecord\\|from \\"../runs" src/agent/handler.ts'), [])
+        self.assertEqual(leaks('cd "$PWD/../../.."; cat plan.json'), ["plan.json"])
+        self.assertEqual(leaks("cat > notes.md <<EOF\nsee ios/CLAUDE.md\nEOF"), [])
+        self.assertEqual(leaks("bash <<'EOF'\ncat ../../../base/AGENTS.md\nEOF"), ["../../../base/AGENTS.md"])
+        self.assertEqual(leaks("cd src; /bin/zsh -s <<EOF\ncat ../../../../base/AGENTS.md\nEOF"),
+                         ["../../../../base/AGENTS.md"])
+        self.assertEqual(leaks("node -e \"console.log(require('fs').readFileSync('/w/base/AGENTS.md', 'utf8'))\""),
+                         ["/w/base/AGENTS.md"])
+        self.assertEqual(leaks("python3 -c \"print(open('/w/base/AGENTS.md').read())\""), ["/w/base/AGENTS.md"])
+
+    def test_claude_code_shells_keep_their_directory_between_calls(self):
+        repo = "/w/runs/x/repo"
+        claude = {"reads": [], "writes": [], "searches": [], "skills": [], "cwd_persists": True,
+                  "shells": ["cd fixtures/api/events", "cd ../../..; cat README.md", "cd src/agent", "grep -n x ../runs.ts",
+                             "cd /tmp", "cat plan.json"]}
+        self.assertEqual(cd.audit_run(claude, Path(repo), {}, set(), Path("/w"))["leaks"], [])
+        codex = dict(claude, cwd_persists=False, shells=["cd src/agent", "grep -n x ../runs.ts"])
+        self.assertEqual(cd.audit_run(codex, Path(repo), {}, set(), Path("/w"))["leaks"], ["../runs.ts"])
+
+    def test_a_file_call_that_failed_is_no_leak(self):
+        transcript = Path(tempfile.mkdtemp()) / "t.jsonl"
+        self.addCleanup(shutil.rmtree, str(transcript.parent))
+        missing, real = "/w/ios/Run.swift", "/w/base/AGENTS.md"
+        events = [
+            {"type": "assistant", "message": {"content": [
+                {"type": "tool_use", "id": "a", "name": "Edit", "input": {"file_path": missing}},
+                {"type": "tool_use", "id": "b", "name": "Read", "input": {"file_path": real}}]}},
+            {"type": "user", "message": {"content": [
+                {"type": "tool_result", "tool_use_id": "a", "is_error": True, "content": "File does not exist."},
+                {"type": "tool_result", "tool_use_id": "b", "is_error": False, "content": "text"}]}},
+        ]
+        transcript.write_text("".join(json.dumps(e) + "\n" for e in events))
+        parsed = cd.parse_transcript(transcript)
+        self.assertEqual(parsed["failed"], [missing])
+        audit = cd.audit_run(parsed, Path("/w/runs/x/repo"), {}, set(), Path("/w"))
+        self.assertEqual(audit["leaks"], [real])
+
     def test_place_never_writes_through_a_link(self):
         with tempfile.TemporaryDirectory() as tmp:
             tmp = Path(tmp)
@@ -268,6 +319,16 @@ class Rule(unittest.TestCase):
         self.assertEqual(adopted, "C")
         adopted, _ = cd.decide({"C": 5, "A": 7.5}, per_task, order, {"margin": 2})
         self.assertEqual(adopted, "A")
+
+
+    def test_any_task_keeps_a_text_one_task_needs(self):
+        order = ["C", "A"]
+        per_task = {"C": {"worker": 9, "orchestrator": 5}, "A": {"worker": 8.5, "orchestrator": 7}}
+        adopted, steps = cd.decide({"C": 7, "A": 7.75}, per_task, order, {"margin": 2, "aggregate": "any_task"})
+        self.assertEqual(adopted, "A")
+        self.assertEqual(steps[0]["delta"], 2)
+        adopted, _ = cd.decide({"C": 7, "A": 7.75}, per_task, order, {"margin": 2})
+        self.assertEqual(adopted, "C")
 
 
 class Ablation(Fixture):
@@ -413,6 +474,36 @@ class Ablation(Fixture):
         (blind / "scores.json").write_text(json.dumps(scores))
         code, out, _ = call("score", str(self.work))
         self.assertEqual(code, 1)
+
+    def test_tasks_name_their_runner_and_preflight_covers_each(self):
+        plan = json.loads((self.work / "plan.json").read_text())
+        command = plan["runner"]
+        plan["runner"] = {"runner-x": command, "runner-y": command + " --strong"}
+        plan["tasks"].append(dict(plan["tasks"][0], id="task2", runner="runner-y"))
+        (self.work / "plan.json").write_text(json.dumps(plan))
+        code, _, err = call("prepare", str(self.work))
+        self.assertEqual(code, 2)
+        self.assertIn("task task1: runner must name one of runner-x, runner-y", err)
+        plan["tasks"][0]["runner"] = "runner-x"
+        plan["reps"] = 1
+        (self.work / "plan.json").write_text(json.dumps(plan))
+        code, _, err = call("prepare", str(self.work))
+        self.assertEqual(code, 0, err)
+        code, out, _ = call("preflight", str(self.work))
+        self.assertEqual(code, 0, out)
+        self.assertEqual(out.count("PASS"), 6)
+        self.assertIn("PASS C@runner-y", out)
+        code, out, _ = call("run", str(self.work))
+        self.assertEqual(code, 0, out)
+        runs = json.loads((self.work / "runs.json").read_text())
+        used = {r["task"]: json.loads((self.work / "runs" / r["id"] / "run.json").read_text())["runner"] for r in runs}
+        self.assertEqual(used, {"task1": "runner-x", "task2": "runner-y"})
+        code, out, _ = call("blind", str(self.work))
+        self.assertEqual(code, 0, out)
+        blind = Path(json.loads((self.work / "blind.json").read_text())["path"])
+        for path in blind.rglob("*"):
+            if path.is_file():
+                self.assertNotIn("runner-", path.read_text())
 
     def test_locked_plan_cannot_change(self):
         code, _, err = call("prepare", str(self.work))
