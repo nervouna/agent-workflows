@@ -1,7 +1,7 @@
 #!/usr/bin/env python3
 
 import argparse
-from datetime import datetime
+from datetime import datetime, timezone
 import glob
 import json
 import os
@@ -50,6 +50,9 @@ CLAUDE_CODE_USAGE_FIELDS = (
     "cache_creation_input_tokens",
     "output_tokens",
 )
+
+
+EPOCH = datetime.fromtimestamp(0, timezone.utc)
 
 
 class UsageError(ValueError):
@@ -725,23 +728,60 @@ def is_claude_code_transcript(records):
     )
 
 
-def summarize_claude_code(conversation_id, records, window=None):
-    """A Claude Code session or subagent transcript. One API response is written as several
-    records, one per content block, that repeat its message id and usage, so usage counts
-    once per message id. A session file can also hold subagent (sidechain) records; those
-    belong to the subagent and are left out when the file has main-thread records."""
+def new_claimed():
+    """What one run has counted from Claude Code transcripts, so that no copy counts it again."""
+    return {"entries": set(), "messages": set(), "tools": set()}
+
+
+def claude_code_entry_key(record):
+    """A record's identity across copies. Bookkeeping records without a uuid (API request logs)
+    only feed the time bounds, so their type, timestamp and id are identity enough."""
+    return record.get("uuid") or (record.get("type"), record.get("timestamp"), record.get("id"))
+
+
+def claude_code_entries(files, claimed):
+    """The records of a session's or subagent's transcript files, each counted once. A forked
+    session copies its parent's transcript and its subagents' transcripts with every record
+    unchanged (uuid, message id, timestamp), so the copies overlap the original. A session
+    file can also hold subagent (sidechain) records; those belong to the subagent and are left
+    out when the file has main-thread records."""
+    entries = []
+    keys = set()
+    for records in files:
+        main_thread = any(
+            record.get("type") == "assistant" and not record.get("isSidechain")
+            for record in records
+        )
+        for record in records:
+            key = claude_code_entry_key(record)
+            if key in keys or key in claimed["entries"]:
+                continue
+            if main_thread and record.get("isSidechain"):
+                continue
+            keys.add(key)
+            entries.append(record)
+    claimed["entries"].update(keys)
+    if len(files) > 1:
+        # Copies that each went on after the fork interleave; put their records in time order.
+        entries.sort(
+            key=lambda record: (record_time(record.get("timestamp")) or EPOCH).timestamp()
+        )
+    return entries
+
+
+def summarize_claude_code(conversation_id, files, window=None, claimed=None):
+    """One Claude Code session or subagent: its transcript files, the original and the copies
+    forked sessions keep of it. Records and responses another target of the run already
+    counted (claimed) are left out. One API response is written as several records, one per
+    content block, that repeat its message id and usage, so usage counts once per message id."""
+    claimed = new_claimed() if claimed is None else claimed
     summary = empty_summary(conversation_id)
     bounds = {"earliest": None, "latest": None, "started_at": None, "ended_at": None}
-    main_thread = any(
-        record.get("type") == "assistant" and not record.get("isSidechain") for record in records
-    )
     usage_by_message = {}
     order = []
     tool_ids = set()
     unnamed_tool_calls = 0
-    for record in records:
-        if main_thread and record.get("isSidechain"):
-            continue
+    for record in claude_code_entries(files, claimed):
         if not in_window(record.get("timestamp"), window):
             continue
         update_time_bounds(record.get("timestamp"), bounds)
@@ -757,16 +797,20 @@ def summarize_claude_code(conversation_id, records, window=None):
         if isinstance(content, list):
             for block in content:
                 if isinstance(block, dict) and block.get("type") == "tool_use":
-                    if block.get("id"):
-                        tool_ids.add(block["id"])
-                    else:
+                    if not block.get("id"):
                         unnamed_tool_calls += 1
+                    elif block["id"] not in claimed["tools"]:
+                        tool_ids.add(block["id"])
         key = message.get("id") or record.get("requestId") or record.get("uuid")
         usage = message.get("usage")
+        if key in claimed["messages"]:
+            continue
         if isinstance(usage, dict) and has_any_field(usage, CLAUDE_CODE_USAGE_FIELDS):
             if key not in usage_by_message:
                 order.append(key)
             usage_by_message[key] = usage
+    claimed["messages"].update(order)
+    claimed["tools"].update(tool_ids)
     for key in order:
         usage = usage_by_message[key]
         step_input = read_int(usage, "input_tokens")
@@ -820,8 +864,7 @@ def summarized_sources(paths, codex_home=None):
     return tuple(sorted(set(os.path.realpath(source) for source in sources)))
 
 
-def summarize_file(conversation_id, path, codex_home=None, window=None):
-    records = load_jsonl(path)
+def summarize_records(conversation_id, records, codex_home=None, window=None):
     if is_codex_rollout(records):
         return summarize_codex_rollout(conversation_id, records, window)
     if is_codex_exec_output(records):
@@ -831,20 +874,27 @@ def summarize_file(conversation_id, path, codex_home=None, window=None):
         if rollouts:
             return summarize_transcript(thread, rollouts, codex_home, window)
         return summarize_codex_exec_output(conversation_id, records, window)
-    if is_claude_code_transcript(records):
-        return summarize_claude_code(conversation_id, records, window)
     if is_pi_session(records):
         return summarize_pi_session(conversation_id, records, window)
     return summarize_antigravity_transcript(conversation_id, records, window)
 
 
-def summarize_transcript(conversation_id, paths, codex_home=None, window=None):
+def summarize_transcript(conversation_id, paths, codex_home=None, window=None, claimed=None):
+    """One target's files. Claude Code transcripts are read as one: a subagent's agentId finds
+    its transcript in every session forked from the one that ran it."""
     if isinstance(paths, str):
         paths = [paths]
-    return merge_summaries(
-        conversation_id,
-        [summarize_file(conversation_id, path, codex_home, window) for path in paths],
-    )
+    summaries = []
+    claude_code = []
+    for path in paths:
+        records = load_jsonl(path)
+        if is_claude_code_transcript(records):
+            claude_code.append(records)
+        else:
+            summaries.append(summarize_records(conversation_id, records, codex_home, window))
+    if claude_code:
+        summaries.append(summarize_claude_code(conversation_id, claude_code, window, claimed))
+    return merge_summaries(conversation_id, summaries)
 
 
 def build_aggregate(summaries):
@@ -891,6 +941,8 @@ def collect(args):
     summaries = []
     missing = []
     seen = set()
+    # A forked Claude Code session repeats its parent's records: named together, they count once.
+    claimed = new_claimed()
     for target in args.targets:
         try:
             conversation_id, paths = resolve_transcript_path(target, args)
@@ -906,7 +958,9 @@ def collect(args):
             continue
         seen.add(key)
         summaries.append(
-            summarize_transcript(conversation_id, paths, getattr(args, "codex_home", None), window)
+            summarize_transcript(
+                conversation_id, paths, getattr(args, "codex_home", None), window, claimed
+            )
         )
 
     payload = {
