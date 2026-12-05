@@ -241,23 +241,6 @@ def strip_prefix(words):
     return words[i:]
 
 
-def simple_commands(tokens):
-    """Split a token list into simple commands (lists of words), dropping redirection targets."""
-    out, words, skip = [], [], False
-    for t in tokens + ["\n"]:
-        if t in Lexer.OPS:
-            if words:
-                out.append(words)
-            words = []
-        elif skip:
-            skip = False
-        elif t in Lexer.REDIRS:
-            skip = True
-        else:
-            words.append(t)
-    return out
-
-
 def expand_braces(word):
     """Expand the comma form of brace expansion, as in `cp settings.json{,.bak}`."""
     m = re.search(r"\{([^{}]*,[^{}]*)\}", word)
@@ -596,8 +579,24 @@ def check_simq(command):
 # --- scanning --------------------------------------------------------------------------------
 
 def scan_tokens(tokens, cwd, raw, depth, findings):
-    for words in simple_commands(tokens):
-        cwd = scan_words(words, cwd, raw, depth, findings)
+    """Check each simple command in a token list, dropping redirection targets. A `cd` inside
+    `( ... )` runs in a subshell, so the directory goes back when the parenthesis closes."""
+    stack, words, skip = [], [], False
+    for t in tokens + ["\n"]:
+        if t in Lexer.OPS:
+            if words:
+                cwd = scan_words(words, cwd, raw, depth, findings)
+            words = []
+            if t == "(":
+                stack.append(cwd)
+            elif t == ")" and stack:
+                cwd = stack.pop()
+        elif skip:
+            skip = False
+        elif t in Lexer.REDIRS:
+            skip = True
+        else:
+            words.append(t)
     return cwd
 
 
@@ -906,6 +905,27 @@ def dump_json(data):
     return json.dumps(data, indent=2, ensure_ascii=False) + "\n"
 
 
+SECRET_KEY = re.compile(r"key|token|secret|passw|auth|credential|cookie|session", re.I)
+
+
+def masked(data, under_env=False):
+    """A copy of JSON data for display: values under `env` and values of secret-looking keys masked."""
+    if isinstance(data, dict):
+        return {k: ("***" if (under_env or SECRET_KEY.search(k)) and not isinstance(v, (dict, list))
+                    else masked(v, under_env or k == "env")) for k, v in data.items()}
+    if isinstance(data, list):
+        return [masked(v, under_env) for v in data]
+    return "***" if under_env else data
+
+
+def preview(text):
+    """text (a JSON document) with secrets masked, for printing; None when it is not JSON."""
+    try:
+        return dump_json(masked(json.loads(text)))
+    except ValueError:
+        return None
+
+
 def cmd_install(args):
     import difflib
     apply = "--apply" in args
@@ -956,13 +976,22 @@ def cmd_install(args):
             old = None
         if old == new:
             continue
+        # Show the change with secrets masked: an agent's settings can hold tokens under `env`.
+        shown_new = preview(new) or new
         if old is None:
-            print("new file %s:\n%s" % (path, new))
+            print("new file %s:\n%s" % (path, shown_new))
         else:
             target = os.path.realpath(path)
             label = path if target == path else "%s (-> %s)" % (path, target)
-            print("change %s:" % label)
-            sys.stdout.writelines(difflib.unified_diff(old.splitlines(True), new.splitlines(True), "before", "after"))
+            shown_old = preview(old)
+            if shown_old is None:
+                print("change %s (its current content is not JSON and is not shown)" % label)
+            else:
+                print("change %s:" % label)
+                sys.stdout.writelines(difflib.unified_diff(shown_old.splitlines(True), shown_new.splitlines(True),
+                                                           "before", "after"))
+                if dump_json(json.loads(old)) != old:
+                    print("(the file is also rewritten as JSON indented by 2 spaces)")
             print()
         if apply:
             target = os.path.realpath(path)

@@ -111,6 +111,10 @@ check allow "$REPO" "xcodebuild build -scheme A"
 check allow "$REPO/ios" "xcodebuild build -scheme A"
 check allow "$HOME/plain" "xcodebuild build -scheme A"
 check allow "$WT" "cd $REPO && xcodebuild build -scheme A"
+check block "$WT" "(cd $REPO && echo preparing); xcodebuild build -scheme A"
+check allow "$REPO" "(cd $WT && echo preparing); xcodebuild build -scheme A"
+check block "$REPO" "(cd $WT && xcodebuild build -scheme A)"
+check allow "$WT" "(cd $REPO && xcodebuild build -scheme A); echo done"
 check allow "$WT" "git commit -m 'run xcodebuild build in the worktree'"
 check allow "$WT" "grep -rn xcodebuild docs/"
 says "xcodebuild -derivedDataPath build/DerivedData build -scheme A" "$WT" "xcodebuild build -scheme A"
@@ -228,6 +232,21 @@ grep -q abc123 "$LOG" && bad "the log keeps a secret assignment" || ok
 [ "$("$GUARD" mode | awk '$1 == "simctl-create" {print $2}')" = enforce ] && ok || bad "mode --rule is not kept"
 grep -qx "mode=observe" "$CONF/config" && ok || bad "mode does not write the default: $(cat "$CONF/config")"
 "$GUARD" log | grep -q "observed config-backup" && ok || bad "log does not list findings"
+
+# install: the preview masks secrets, the files written keep them.
+mkdir -p "$HOME/.claude"
+printf '{"env":{"ANTHROPIC_AUTH_TOKEN":"placeholder-not-a-token","DEBUG":"1"},"apiKeyHelper":"op read x","model":"opus"}' \
+  > "$HOME/.claude/settings.json"
+out=$(CLAUDE_CONFIG_DIR="$HOME/.claude" "$GUARD" install --agent claude 2>&1)
+case $out in *placeholder-not-a-token*|*"op read x"*) bad "install preview prints a secret: $out" ;; *) ok ;; esac
+case $out in *"agent-guard"*"hook --agent claude"*) ok ;; *) bad "install preview lacks the hook: $out" ;; esac
+grep -q placeholder-not-a-token "$HOME/.claude/settings.json" && ! grep -q agent-guard "$HOME/.claude/settings.json" && ok \
+  || bad "install without --apply changed settings.json"
+CLAUDE_CONFIG_DIR="$HOME/.claude" "$GUARD" install --agent claude --apply >/dev/null 2>&1
+[ "$(jq -r '.env.ANTHROPIC_AUTH_TOKEN' "$HOME/.claude/settings.json")" = placeholder-not-a-token ] && ok \
+  || bad "install --apply lost a secret"
+jq -e '.hooks.PreToolUse[0].hooks[0].command | contains("agent-guard")' "$HOME/.claude/settings.json" >/dev/null && ok \
+  || bad "install --apply did not add the hook"
 
 printf 'agent-guard: %d passed, %d failed\n' "$pass" "$failed"
 [ "$failed" -eq 0 ]
