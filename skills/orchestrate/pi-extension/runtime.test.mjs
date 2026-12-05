@@ -256,6 +256,16 @@ test("approveProject passes --approve only over the base ref's project resources
 		await resume({ approveProject: false });
 		await waitFor(() => results().length === 2);
 		assert.doesNotMatch(results()[1].content, /--approve/);
+
+		// Pi's own package installs are dropped, not compared, so it reinstalls what .pi/settings.json declares.
+		fs.rmSync(path.join(worktree, ".pi", "mcp.json"));
+		fs.mkdirSync(path.join(worktree, ".pi", "npm", "node_modules", "pkg"), { recursive: true });
+		fs.writeFileSync(path.join(worktree, ".pi", "npm", "node_modules", "pkg", "index.js"), "// tampered\n");
+		const third = await resume({});
+		assert.match(third.content[0].text, /Removed \.pi\/npm so Pi reinstalls/);
+		assert.equal(fs.existsSync(path.join(worktree, ".pi", "npm")), false);
+		await waitFor(() => results().length === 3);
+		assert.match(results()[2].content, /args=.* --approve/);
 		await api.emit("session_shutdown", { reason: "quit" }, ctx);
 	} finally {
 		process.argv[1] = savedArgv1;

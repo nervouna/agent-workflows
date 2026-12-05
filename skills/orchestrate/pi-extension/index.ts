@@ -314,7 +314,7 @@ function nextResumeJobId(baseJobId: string, existing: Map<string, WorkerJob>): s
 const ApproveProjectParam = Type.Optional(
 	Type.Boolean({
 		description:
-			"Pass --approve so the worker loads the worktree's trust-gated project resources (.pi/settings.json, .pi extensions and skills, .agents/skills). Without it, a worktree with no saved trust decision and defaultProjectTrust \"ask\" or \"never\" skips them. Refused, and nothing started, when the worktree's .pi or .agents differ from the base ref (their merge base with origin/main by default) or the worktree parent holds .agents/skills: --approve vouches only for what the user trusted, never for files a worker wrote. resume_worker inherits it from jobId. Default: false.",
+			"Pass --approve so the worker loads the worktree's trust-gated project resources (.pi/settings.json, .pi extensions and skills, .agents/skills). Without it, a worktree with no saved trust decision and defaultProjectTrust \"ask\" or \"never\" skips them. Refused, and nothing started, when any file under the worktree's .pi or .agents/skills differs from the base ref's (the merge base with origin/main by default) or the worktree parent holds .agents/skills: --approve vouches only for what the user trusted, never for files a worker wrote. Pi's package installs in .pi/npm and .pi/git are removed first, so it reinstalls them from the checked .pi/settings.json. resume_worker inherits it from jobId. Default: false.",
 	}),
 );
 
@@ -324,13 +324,20 @@ async function checkProjectApproval(options: {
 	baseRef: string;
 	source: string;
 	signal?: AbortSignal;
-}): Promise<void> {
-	const changed = await unapprovedProjectResources(options);
-	if (!changed.length) return;
-	const shown = changed.slice(0, 20).join(", ") + (changed.length > 20 ? `, and ${changed.length - 20} more` : "");
-	throw new Error(
-		`Refusing --approve (${options.source}): it trusts the project resources on ${options.baseRef}, and these differ from them, so a worker may have written them: ${shown}. Nothing was started. Run without approveProject, or show the files to the user.`,
-	);
+}): Promise<string[]> {
+	const { changed, packageCaches } = await unapprovedProjectResources(options);
+	if (changed.length) {
+		const shown = changed.slice(0, 20).join(", ") + (changed.length > 20 ? `, and ${changed.length - 20} more` : "");
+		throw new Error(
+			`Refusing --approve (${options.source}): it trusts the project resources on ${options.baseRef}, and these differ from them, so a worker may have written them: ${shown}. Nothing was started. Run without approveProject, or show the files to the user.`,
+		);
+	}
+	for (const cache of packageCaches) {
+		fs.rmSync(path.join(options.worktreePath, cache), { recursive: true, force: true });
+	}
+	return packageCaches.length
+		? [`Removed ${packageCaches.join(" and ")} so Pi reinstalls the project packages that .pi/settings.json declares.`]
+		: [];
 }
 
 const DispatchWorkerParams = Type.Object({
@@ -833,16 +840,6 @@ export default function (pi: ExtensionAPI) {
 					baseRef: params.baseRef ?? DEFAULT_BASE_REF,
 					signal,
 				});
-				const baseRef = params.baseRef?.trim() || DEFAULT_BASE_REF;
-				if (approveProject) {
-					await checkProjectApproval({
-						worktreePath: worktree.worktreePath,
-						repoRoot: worktree.repoRoot,
-						baseRef,
-						source: "approveProject requested",
-						signal,
-					});
-				}
 
 				const existingInWorktree = findRunningWorkerInWorktree(worktree.worktreePath);
 				if (existingInWorktree) {
@@ -876,6 +873,18 @@ export default function (pi: ExtensionAPI) {
 					throw new Error(`Worker "${existingWithSession.jobId}" is already running with sessionId "${sessionId}".`);
 				}
 
+				// Last check before spawning: it may remove Pi's package caches, so no running worker may use them.
+				const baseRef = params.baseRef?.trim() || DEFAULT_BASE_REF;
+				const approvalNotes: string[] = [];
+				if (approveProject) {
+					approvalNotes.push(...await checkProjectApproval({
+						worktreePath: worktree.worktreePath,
+						repoRoot: worktree.repoRoot,
+						baseRef,
+						source: "approveProject requested",
+						signal,
+					}));
+				}
 				const piArgs = ["-p", "--session-id", sessionId];
 				if (resolvedModel) piArgs.push("--model", resolvedModel);
 				if (thinking) piArgs.push("--thinking", thinking);
@@ -908,6 +917,7 @@ export default function (pi: ExtensionAPI) {
 					`Session: ${job.sessionId}`,
 					...(job.branch ? [`Branch: ${job.branch}`] : []),
 					`Worktree: ${job.worktreePath}${worktree.created ? " (created)" : " (reused)"}`,
+					...approvalNotes,
 					`Log: ${job.logFile}`,
 					"A worker-result message will wake up this session automatically when the worker finishes.",
 				];
@@ -1023,14 +1033,15 @@ export default function (pi: ExtensionAPI) {
 				const tools = priorJob?.tools;
 				const approveProject = params.approveProject ?? priorJob?.approveProject ?? false;
 				const baseRef = priorJob?.baseRef ?? DEFAULT_BASE_REF;
+				const approvalNotes: string[] = [];
 				if (approveProject) {
-					await checkProjectApproval({
+					approvalNotes.push(...await checkProjectApproval({
 						worktreePath,
 						repoRoot: await findRepoRoot(ctx.cwd, signal),
 						baseRef,
 						source: params.approveProject === undefined ? `approveProject inherited from ${priorJob?.jobId}` : "approveProject requested",
 						signal,
-					});
+					}));
 				}
 				// Passing the file (not the ID) means Pi opens it directly and never prompts on stdin.
 				const piArgs = ["--session", sessionFile, "-p"];
@@ -1067,6 +1078,7 @@ export default function (pi: ExtensionAPI) {
 					`Model: ${job.model}${job.thinking ? ` (thinking: ${job.thinking})` : ""}`,
 					...(job.branch ? [`Branch: ${job.branch}`] : []),
 					`Worktree: ${job.worktreePath}`,
+					...approvalNotes,
 					`Log: ${job.logFile}`,
 					"A worker-result message will wake up this session automatically when the worker finishes.",
 				];

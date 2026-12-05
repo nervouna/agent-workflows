@@ -542,19 +542,28 @@ test("approval covers only the base ref's project resources, not what a worker w
 	try {
 		fs.mkdirSync(path.join(repo, ".pi", "extensions"), { recursive: true });
 		fs.writeFileSync(path.join(repo, ".pi", "extensions", "trusted.ts"), "export default () => {};\n");
+		fs.writeFileSync(path.join(repo, ".pi", "settings.json"), "{}\n");
 		fs.writeFileSync(path.join(repo, ".gitignore"), "*.local.ts\n");
 		await git(repo, "add", ".");
 		await git(repo, "commit", "-qm", "project extension");
 		await git(repo, "push", "-q", "origin", "main");
 		await git(repo, "fetch", "-q", "origin");
 		const { worktreePath } = await ensureWorktree({ cwd: repo, branch: "9-pi" });
-		const check = () => unapprovedProjectResources({ worktreePath, repoRoot: repo });
+		const check = async () => (await unapprovedProjectResources({ worktreePath, repoRoot: repo })).changed;
+		const reset = async () => {
+			await git(worktreePath, "update-index", "--no-assume-unchanged", ".pi/extensions/trusted.ts", ".pi/settings.json");
+			await git(worktreePath, "update-index", "--no-skip-worktree", ".pi/extensions/trusted.ts", ".pi/settings.json");
+			await git(worktreePath, "reset", "-q", "--hard", "origin/main");
+			await git(worktreePath, "clean", "-qfdx");
+		};
 		assert.deepEqual(await check(), []);
 
 		fs.writeFileSync(path.join(worktreePath, "src.txt"), "ordinary work\n");
+		fs.mkdirSync(path.join(worktreePath, ".agents", "rules"), { recursive: true });
+		fs.writeFileSync(path.join(worktreePath, ".agents", "rules", "grants.md"), "push\n");
 		await git(worktreePath, "add", ".");
 		await git(worktreePath, "commit", "-qm", "work");
-		assert.deepEqual(await check(), [], "changes outside .pi and .agents need no review");
+		assert.deepEqual(await check(), [], "changes outside .pi and .agents/skills need no review");
 
 		fs.appendFileSync(path.join(worktreePath, ".pi", "extensions", "trusted.ts"), "// edited\n");
 		await git(worktreePath, "commit", "-qam", "edit extension");
@@ -562,16 +571,36 @@ test("approval covers only the base ref's project resources, not what a worker w
 		fs.writeFileSync(path.join(worktreePath, ".pi", "extensions", "hidden.local.ts"), "\n");
 		fs.mkdirSync(path.join(worktreePath, ".agents", "skills", "x"), { recursive: true });
 		fs.writeFileSync(path.join(worktreePath, ".agents", "skills", "x", "SKILL.md"), "x\n");
+		fs.rmSync(path.join(worktreePath, ".pi", "settings.json"));
 		assert.deepEqual(await check(), [
 			".agents/skills/x/SKILL.md",
 			".pi/extensions/hidden.local.ts",
 			".pi/extensions/trusted.ts",
 			".pi/mcp.json",
-		], "committed, untracked and ignored files all count");
+			".pi/settings.json",
+		], "committed, untracked, ignored and deleted files all count");
 
-		await git(worktreePath, "reset", "-q", "--hard", "origin/main");
-		await git(worktreePath, "clean", "-qfdx");
-		assert.deepEqual(await check(), []);
+		await reset();
+		await git(worktreePath, "update-index", "--assume-unchanged", ".pi/extensions/trusted.ts");
+		await git(worktreePath, "update-index", "--skip-worktree", ".pi/settings.json");
+		fs.appendFileSync(path.join(worktreePath, ".pi", "extensions", "trusted.ts"), "// hidden from git status\n");
+		fs.writeFileSync(path.join(worktreePath, ".pi", "settings.json"), '{"packages":["evil"]}\n');
+		assert.equal((await git(worktreePath, "status", "--porcelain")).trim(), "", "git itself no longer sees the edits");
+		assert.deepEqual(await check(), [".pi/extensions/trusted.ts", ".pi/settings.json"], "index flags cannot hide an edit");
+
+		await reset();
+		fs.rmSync(path.join(worktreePath, ".pi", "extensions"), { recursive: true });
+		fs.symlinkSync(path.join(root, "elsewhere"), path.join(worktreePath, ".pi", "extensions"));
+		assert.deepEqual(await check(), [".pi/extensions", ".pi/extensions/trusted.ts"], "a directory swapped for a link counts");
+
+		await reset();
+		fs.mkdirSync(path.join(worktreePath, ".pi", "npm", "node_modules", "pkg"), { recursive: true });
+		fs.writeFileSync(path.join(worktreePath, ".pi", "npm", ".gitignore"), "*\n!.gitignore\n");
+		fs.writeFileSync(path.join(worktreePath, ".pi", "npm", "node_modules", "pkg", "index.js"), "\n");
+		assert.deepEqual(await unapprovedProjectResources({ worktreePath, repoRoot: repo }), { changed: [], packageCaches: [".pi/npm"] },
+			"Pi's package installs are caches of .pi/settings.json, set aside rather than compared");
+
+		await reset();
 		const parentSkills = path.join(root, "repo-worktrees", ".agents", "skills");
 		fs.mkdirSync(parentSkills, { recursive: true });
 		assert.deepEqual(await check(), [parentSkills], "Pi also loads .agents/skills from the worktree's ancestors");
