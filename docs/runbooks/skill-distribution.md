@@ -142,6 +142,7 @@ to `.agents/skills/`; with both, Claude Code's entry links to the `.agents/skill
 global install may overwrite same-named skills and is not part of the isolated smoke check above. Do not use `--all` as a substitute for the explicit public skill
 selection `--skill '*'`. Consumers do not need uv or this repository's development dependencies.
 
-The maintainer's own machines do not use `npx skills add` for these skills: each agent's user skill
-directory links to a local checkout instead, so edits are never copied and left behind. The internal
-`maintain-codex-agents` skill describes that layout.
+The maintainer's own machines install these skills the same way, with `-g -a claude-code -a codex`,
+so they run what is on `main`: a change reaches them after it is merged and
+`npx skills update -g --source nervouna/agent-workflows` runs. The internal `maintain-codex-agents`
+skill describes the steps.
