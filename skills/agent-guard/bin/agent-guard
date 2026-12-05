@@ -597,15 +597,22 @@ def check_simq(command):
 
 def scan_tokens(tokens, cwd, raw, depth, findings):
     for words in simple_commands(tokens):
-        words = strip_prefix(words)
-        if not words:
-            continue
+        cwd = scan_words(words, cwd, raw, depth, findings)
+    return cwd
+
+
+def scan_words(words, cwd, raw, depth, findings):
+    """Check one simple command; returns the working directory after it (`cd` changes it)."""
+    words = strip_prefix(words)
+    while len(words) > 2 and os.path.basename(words[0]) == "simq" and words[1] == "run" and "--" in words:
+        words = strip_prefix(words[words.index("--") + 1:])  # what simq runs is checked like any command
+    if words:
         cmd, args = os.path.basename(words[0]), words[1:]
         if cmd in ("cd", "pushd"):
             dirs = [a for a in args if not a.startswith("-")]
             if dirs and "$" not in dirs[0] and "`" not in dirs[0]:
                 cwd = resolve(dirs[0], cwd)
-            continue
+            return cwd
         f = None
         if cmd == "xcodebuild":
             f = check_xcodebuild(args, cwd, raw)
