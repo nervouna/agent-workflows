@@ -1,6 +1,6 @@
 # Security
 
-The skills here are instructions that coding agents follow with the user's own permissions: they run shell commands, edit files, handle signing identities and credentials, and merge Git branches. The audit tool runs `git` inside the user's Codex home, next to auth files, sessions and secrets. A skill that leads an agent to expose a credential or take a destructive step it was not asked to take is a security problem, and so is an audit command that reads or prints more than it should.
+Agents follow these skills with the user's own permissions, and the audit tool runs inside the user's Codex home, next to auth files and sessions.
 
 ## Reporting a vulnerability
 
