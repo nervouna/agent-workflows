@@ -107,7 +107,7 @@ In order:
 
 ## Merge
 
-- Merge only after an "accepted" review (and any required CI / automated review gates, `orch.py gates`), with `orch.py merge --pr N --sha <accepted head>`, adding `--method` when the project's instructions name one.
+- Merge only after an "accepted" review (and any required CI / automated review gates, `orch.py gates`), with `orch.py merge --pr N --sha <accepted head>`. It refuses any other head and moves PRs stacked on the branch to `main` before deleting it; add `--method` when the project's instructions name one.
 - Fill the delivery record with `orch.py delivery-record`: the actual resolved implementer model ID(s) (never tier aliases), total tokens and tool calls, rework rounds, dispatch-to-merge time (with implementation duration), defects found in review and in acceptance. `--usage` reads Pi, Codex and Antigravity sessions through `scripts/usage.py`; your client reference says where other numbers come from.
 - Clean up the implementer workspace only after its commits are pushed or merged (`orch.py cleanup` checks; see your client reference).
 

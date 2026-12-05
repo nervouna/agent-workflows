@@ -42,7 +42,7 @@ Treat `<= 350` words as healthy, `351-399` as warning range, and `>= 400` as a h
 
 ## Skill Placement
 
-- On the maintainer's own machines, install them like anyone else, from the public repository: `npx skills add nervouna/agent-workflows --skill <skill-name> -g -a claude-code -a codex`. The CLI keeps one copy in `~/.agents/skills/<skill-name>`, which Codex reads, and links `"${CLAUDE_CONFIG_DIR:-$HOME/.claude}/skills/<skill-name>"` to it for Claude Code (quote it: on macOS the path contains a space).
+- On the maintainer's own machines, install the public skills (`skills/`) like anyone else, from the public repository: `npx skills add nervouna/agent-workflows --skill <skill-name> -g -a claude-code -a codex`. The CLI keeps one copy in `~/.agents/skills/<skill-name>`, which Codex reads, and links `"${CLAUDE_CONFIG_DIR:-$HOME/.claude}/skills/<skill-name>"` to it for Claude Code (quote it: on macOS the path contains a space).
 - A change reaches those machines only after it is merged to `main` and `npx skills update -g --source nervouna/agent-workflows` runs. Do not edit an installed copy: the next update overwrites it.
 - Before installing, find out what already sits at both targets: this repository's own install (listed with `"source": "nervouna/agent-workflows"` in `${XDG_STATE_HOME:-~/.local/state}/skills/.skill-lock.json`), another source's install, a symlink into a checkout, or a hand-made directory. List the planned changes and ask before replacing anything that is not this repository's own install; back up what you replace, and remove a symlink into a checkout first, so that the CLI does not write through it.
 - Do not deploy repository-only maintenance skills into user-level skill directories.
