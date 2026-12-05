@@ -14,7 +14,6 @@ PUBLIC_SKILLS = {
     "apple-signing-workflow",
     "context-diet",
     "orchestrate",
-    "project-memory",
     "repo-storefront",
     "simq",
 }

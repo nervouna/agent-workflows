@@ -20,7 +20,6 @@
 | [apple-signing-workflow](skills/apple-signing-workflow/SKILL.md) | 按预期团队构建、签名并验证 Apple 平台应用 |
 | [context-diet](skills/context-diet/SKILL.md) | 把能机械检查的 agent 指令转成测试和 lint 规则，剩下的文本只有在盲测消融证明有用时才保留 |
 | [orchestrate](skills/orchestrate/SKILL.md) | 通过 GitHub issue 和 PR 推进项目，每个 issue 派一个隔离的实现 agent |
-| [project-memory](skills/project-memory/SKILL.md) | 在 `.codex/project-memory.md` 里保存长期项目决策 |
 | [repo-storefront](skills/repo-storefront/SKILL.md) | 让公开 GitHub 仓库对访客友好：README 开头、社区文件、截图、仓库设置 |
 | [simq](skills/simq/SKILL.md) | Mac 上全机共用的 iOS 模拟器测试队列 |
 
