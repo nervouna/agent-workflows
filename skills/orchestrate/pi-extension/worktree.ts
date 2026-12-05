@@ -246,7 +246,8 @@ export async function ensureWorktree(options: EnsureWorktreeOptions): Promise<En
 // (and .agents/skills from ancestor directories) only with project trust. --approve trusts whatever
 // is there when the worker starts, so it may only vouch for what the user trusted: the base ref's
 // copy. The files on disk are hashed and compared with the base commit's tree, so index flags
-// (assume-unchanged, skip-worktree), fsmonitor and clean filters cannot hide a change. This holds
+// (assume-unchanged, skip-worktree), fsmonitor and clean filters cannot hide a change. Symlinks
+// are followed and their targets compared too; a target outside the worktree is refused. This holds
 // against files a worker writes; a worker that rewrites refs or the user's Pi config could bypass
 // any local check, and project trust is not a boundary against the agent itself (Pi's
 // docs/security.md).
@@ -279,22 +280,18 @@ export async function unapprovedProjectResources(options: {
 		throw new Error(`Cannot compare ${worktreePath} with "${baseRef}": ${base.stderr || "no merge base"}.`);
 	}
 	const format = (await runGit(["rev-parse", "--show-object-format"], worktreePath, signal)).stdout || "sha1";
-	const tree = await gitOrThrow(["ls-tree", "-r", "-z", "--full-tree", base.stdout, "--", ...TRUST_GATED_PATHS], worktreePath, signal);
 	const expected = new Map<string, { kind: string; oid: string }>();
-	for (const record of tree.split("\0")) {
-		const tab = record.indexOf("\t");
-		if (tab < 0) continue;
-		const [mode, type, oid] = record.slice(0, tab).split(" ");
-		const kind = type !== "blob" ? type : mode === "120000" ? "link" : "file";
-		expected.set(record.slice(tab + 1), { kind, oid });
-	}
-
 	const objectId = (bytes: Buffer) =>
 		crypto.createHash(format).update(`blob ${bytes.length}\0`).update(bytes).digest("hex");
 	const actual = new Map<string, { kind: string; oid: string }>();
 	const packageCaches: string[] = [];
+	const outside: string[] = [];
+	const root = canonicalizePath(worktreePath);
+	const scanned: string[] = [];
+	const covered = (rel: string) => scanned.some((prefix) => rel === prefix || rel.startsWith(`${prefix}/`));
+	const queue = [...TRUST_GATED_PATHS];
 	const walk = (rel: string) => {
-		const abs = path.join(worktreePath, rel);
+		const abs = path.join(root, rel);
 		let stat: fs.Stats;
 		try {
 			stat = fs.lstatSync(abs);
@@ -303,6 +300,19 @@ export async function unapprovedProjectResources(options: {
 		}
 		if (stat.isSymbolicLink()) {
 			actual.set(rel, { kind: "link", oid: objectId(fs.readlinkSync(abs, { encoding: "buffer" })) });
+			// Pi reads the target, so the target is compared too, wherever in the worktree it is.
+			let target: string;
+			try {
+				target = fs.realpathSync(abs);
+			} catch {
+				return; // dangling: Pi reads nothing through it
+			}
+			const relTarget = path.relative(root, target);
+			if (!relTarget || relTarget.startsWith("..") || path.isAbsolute(relTarget)) {
+				outside.push(`${rel} -> ${target} (outside what the base ref can vouch for)`);
+			} else {
+				queue.push(relTarget.split(path.sep).join("/"));
+			}
 		} else if (stat.isDirectory()) {
 			if (PI_PACKAGE_CACHES.includes(rel) && ![...expected.keys()].some((key) => key.startsWith(`${rel}/`))) {
 				packageCaches.push(rel);
@@ -315,7 +325,21 @@ export async function unapprovedProjectResources(options: {
 			actual.set(rel, { kind: "special", oid: "" });
 		}
 	};
-	for (const rel of TRUST_GATED_PATHS) walk(rel);
+	while (queue.length) {
+		const batch = [...new Set(queue.splice(0))].filter((rel) => !covered(rel));
+		if (!batch.length) continue;
+		const pathspecs = batch.map((rel) => `:(literal)${rel}`);
+		const tree = await gitOrThrow(["ls-tree", "-r", "-z", "--full-tree", base.stdout, "--", ...pathspecs], worktreePath, signal);
+		for (const record of tree.split("\0")) {
+			const tab = record.indexOf("\t");
+			if (tab < 0) continue;
+			const [mode, type, oid] = record.slice(0, tab).split(" ");
+			const kind = type !== "blob" ? type : mode === "120000" ? "link" : "file";
+			expected.set(record.slice(tab + 1), { kind, oid });
+		}
+		scanned.push(...batch);
+		for (const rel of batch) walk(rel);
+	}
 
 	const changed = new Set<string>();
 	for (const [rel, want] of expected) {
@@ -323,6 +347,7 @@ export async function unapprovedProjectResources(options: {
 		if (!have || have.kind !== want.kind || have.oid !== want.oid) changed.add(rel);
 	}
 	for (const rel of actual.keys()) if (!expected.has(rel)) changed.add(rel);
+	for (const link of outside) changed.add(link);
 
 	// Ancestors the main checkout shares were trusted along with it; the worktree parent was not.
 	const repoAncestors = new Set<string>();

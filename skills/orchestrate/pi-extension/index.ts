@@ -314,7 +314,7 @@ function nextResumeJobId(baseJobId: string, existing: Map<string, WorkerJob>): s
 const ApproveProjectParam = Type.Optional(
 	Type.Boolean({
 		description:
-			"Pass --approve so the worker loads the worktree's trust-gated project resources (.pi/settings.json, .pi extensions and skills, .agents/skills). Without it, a worktree with no saved trust decision and defaultProjectTrust \"ask\" or \"never\" skips them. Refused, and nothing started, when any file under the worktree's .pi or .agents/skills differs from the base ref's (the merge base with origin/main by default) or the worktree parent holds .agents/skills: --approve vouches only for what the user trusted, never for files a worker wrote. Pi's package installs in .pi/npm and .pi/git are removed first, so it reinstalls them from the checked .pi/settings.json. resume_worker inherits it from jobId. Default: false.",
+			"Pass --approve so the worker loads the worktree's trust-gated project resources (.pi/settings.json, .pi extensions and skills, .agents/skills). Without it, a worktree with no saved trust decision and defaultProjectTrust \"ask\" or \"never\" skips them. Refused, and nothing started, when any file under the worktree's .pi or .agents/skills, or reached through a link there, differs from the base ref's (the merge base with origin/main by default), a link there leaves the worktree, or the worktree parent holds .agents/skills: --approve vouches only for what the user trusted, never for files a worker wrote. Pi's package installs in .pi/npm and .pi/git are removed first, so it reinstalls them from the checked .pi/settings.json. resume_worker inherits it from jobId. Default: false.",
 	}),
 );
 
