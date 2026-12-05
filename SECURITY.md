@@ -1,6 +1,6 @@
 # Security
 
-Agents follow these skills with the user's own permissions, and the audit tool runs inside the user's Codex home, next to auth files and sessions.
+Agents follow these skills with the user's own permissions.
 
 ## Reporting a vulnerability
 
@@ -12,7 +12,6 @@ You will get an answer within a week. Fixes land on `main`; there are no maintai
 
 - Skill instructions that lead an agent to print, log or commit secrets, auth files or session content
 - Skill instructions that lead an agent to push, force-update, delete or merge remotely, or take another destructive step, without the user's explicit request
-- A way to make `codex-maintenance` read or print secrets, sessions or history, or change anything in the Codex home
 - A way for the skill installation payload to include files outside `skills/<name>/`
 
 ## Out of scope

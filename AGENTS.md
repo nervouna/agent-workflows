@@ -1,10 +1,6 @@
 # Agent Workflows
 
-- `~/.codex` is an external target: inspect it read-only by default, change it only deliberately, and never mirror its runtime state here.
 - Never print secrets, session content, auth files or raw environment files.
-- Don't commit generated reports that contain local paths, account identifiers or sensitive config values unless reviewed.
-- Destructive maintenance commands need an explicit flag and a clear confirmation path.
-- Prefer small CLI commands with explicit output and a non-zero exit code for failed checks.
 
 ## Public skills (`skills/`)
 

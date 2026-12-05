@@ -34,15 +34,9 @@ echo "skills $version (engines: $(smoke_env npm view "skills@$version" engines -
 cli() { smoke_env npx --yes "skills@$version" "$@"; }
 
 default_list=$(cli add "$skill_source" --list 2>&1)
-internal_list=$(smoke_env env INSTALL_INTERNAL_SKILLS=1 npx --yes "skills@$version" add "$skill_source" --list 2>&1)
 for name in $public_names; do
   printf '%s\n' "$default_list" | grep -q -- "$name" || fail "--list does not show $name"
 done
-if printf '%s\n' "$default_list" | grep -q maintain-codex-agents; then
-  fail "--list shows the internal skill"
-fi
-printf '%s\n' "$internal_list" | grep -q maintain-codex-agents ||
-  fail "--list with INSTALL_INTERNAL_SKILLS=1 does not show the internal skill"
 
 (cd "$single_target" && cli add "$skill_source" --skill app-icon-design -a claude-code --yes) >/dev/null
 (cd "$all_target" && cli add "$skill_source" --skill '*' -a claude-code -a codex --yes) >/dev/null

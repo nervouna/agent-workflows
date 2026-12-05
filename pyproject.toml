@@ -1,17 +1,10 @@
 [project]
-name = "codex-maintenance"
+name = "agent-workflows"
 version = "0.1.0"
-description = "Local maintenance tools for Codex configuration and safety checks."
+description = "Development checks for the agent-workflows skills."
 readme = "README.md"
 requires-python = ">=3.12"
 dependencies = []
-
-[build-system]
-requires = ["hatchling"]
-build-backend = "hatchling.build"
-
-[project.scripts]
-codex-maintenance = "codex_maintenance.cli:main"
 
 [dependency-groups]
 dev = [
@@ -23,7 +16,7 @@ dev = [
 [tool.ruff]
 line-length = 100
 target-version = "py312"
-src = ["src", "tests"]
+src = ["tests"]
 # Skill scripts run on the user's own interpreter (macOS ships Python 3.9) and keep
 # their source style; each skill documents and runs its own tests.
 extend-exclude = ["skills"]
