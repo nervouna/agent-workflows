@@ -4,6 +4,7 @@ Uses real git repositories in a temporary folder and a stand-in for gh that answ
 JSON state file, so nothing touches GitHub.
 """
 
+import itertools
 import json
 import os
 import shutil
@@ -238,8 +239,11 @@ PR_BODY_7 = PR_BODY.replace(
 )
 
 
+CLAUDE_UUIDS = itertools.count()
+
+
 def claude_record(kind, timestamp, message, sidechain=False, **extra):
-    return dict({"type": kind, "uuid": f"u-{timestamp}-{kind}", "sessionId": "s-main", "isSidechain": sidechain,
+    return dict({"type": kind, "uuid": f"u-{next(CLAUDE_UUIDS)}", "sessionId": "s-main", "isSidechain": sidechain,
                  "timestamp": timestamp, "message": message}, **extra)
 
 
@@ -810,6 +814,46 @@ class ClaudeCodeUsageTest(unittest.TestCase):
         ])
         conversation = self.summary("s-main")["conversations"][0]
         self.assertEqual((conversation["models"], conversation["total_tokens"], conversation["tool_calls"]), (["claude-opus-x"], 16, 0))
+
+    def test_subagent_copies_in_forked_sessions_count_once(self):
+        agent = "a1b2c3d4e5f6a7b8c"
+        records = [
+            claude_record("user", "2026-11-30T00:00:00Z", {"role": "user", "content": "brief"}, True, agentId=agent),
+            *claude_turn("m1", "2026-11-30T00:00:05Z", "claude-sonnet-x", (2, 0, 60000, 80),
+                         [{"type": "thinking"}, {"type": "tool_use", "id": "t1"}], sidechain=True),
+            *claude_turn("m2", "2026-11-30T00:01:00Z", "claude-sonnet-x", (2, 60000, 5000, 120),
+                         [{"type": "text"}, {"type": "tool_use", "id": "t2"}], sidechain=True),
+            *claude_turn("m3", "2026-11-30T00:02:00Z", "claude-sonnet-x", (2, 65000, 100, 30),
+                         [{"type": "tool_use", "id": "t3"}], sidechain=True),
+        ]
+        original = os.path.join(self.project, "s-main", "subagents", f"agent-{agent}.jsonl")
+        self.write(original, records)
+        # Sessions forked while the subagent ran keep a copy of its transcript up to the fork,
+        # one cut between the two records of response m2.
+        self.write(os.path.join(self.project, "s-fork-a", "subagents", f"agent-{agent}.jsonl"), records[:4])
+        self.write(os.path.join(self.project, "s-fork-b", "subagents", f"agent-{agent}.jsonl"), records[:2])
+
+        alone = self.summary(original)["conversations"][0]
+        merged = self.summary(agent)["conversations"][0]
+        self.assertEqual((merged["turns"], merged["tool_calls"], merged["duration_seconds"]), (3, 3, 120.0))
+        self.assertEqual(merged["total_tokens"], 6 + 125000 + 65100 + 230)
+        self.assertEqual(dict(merged, conversation_id=None), dict(alone, conversation_id=None))
+
+    def test_a_fork_named_with_its_parent_counts_the_copied_records_once(self):
+        parent = [
+            *claude_turn("m1", "2026-11-30T00:00:00Z", "claude-opus-x", (1, 100, 0, 5), [{"type": "text"}]),
+            *claude_turn("m2", "2026-11-30T01:00:00Z", "claude-opus-x", (1, 200, 0, 5), [{"type": "tool_use", "id": "t1"}]),
+        ]
+        own = [dict(record, sessionId="s-fork") for record in
+               claude_turn("f1", "2026-11-30T02:00:00Z", "claude-opus-x", (1, 300, 0, 5), [{"type": "tool_use", "id": "t2"}])]
+        self.write(os.path.join(self.project, "s-main.jsonl"), parent)
+        self.write(os.path.join(self.project, "s-fork.jsonl"), parent + own)
+
+        both = self.summary("--since", "2026-11-30T00:30:00Z", "s-main", "s-fork")
+        self.assertEqual([c["total_tokens"] for c in both["conversations"]], [206, 306])
+        self.assertEqual((both["aggregate"]["turns"], both["aggregate"]["tool_calls"]), (2, 2))
+        # Named alone, a fork still counts what it copied, as the session that went on.
+        self.assertEqual(self.summary("--since", "2026-11-30T00:30:00Z", "s-fork")["aggregate"]["total_tokens"], 512)
 
     def test_missing_targets_name_the_claude_code_folder(self):
         with self.assertRaises(FileNotFoundError) as caught:
