@@ -47,7 +47,10 @@ DELIVERY_HEADER = [
     "Dispatch to merge",
     "Defects found in review",
     "Defects found in acceptance",
+    "Orchestrator tokens",
 ]
+# Tables written before the orchestrator column existed still fill their six cells.
+LEGACY_DELIVERY_COLUMNS = 6
 VERDICTS = ("accepted", "changes-requested", "on-hold")
 
 
@@ -259,14 +262,15 @@ def fill_delivery_record(body, values, overwrite=False):
     for i in range(section + 1, len(lines) - 2):
         if re.match(r"^#{1,2}\s", lines[i]):
             break
-        if table_cells(lines[i]) != DELIVERY_HEADER:
+        header = table_cells(lines[i])
+        if header not in (DELIVERY_HEADER, DELIVERY_HEADER[:LEGACY_DELIVERY_COLUMNS]):
             continue
         rule = table_cells(lines[i + 1])
         row = lines[i + 2]
-        if len(rule) != len(DELIVERY_HEADER) or not all(re.fullmatch(r":?-{3,}:?", c) for c in rule):
+        if len(rule) != len(header) or not all(re.fullmatch(r":?-{3,}:?", c) for c in rule):
             continue
         cells = table_cells(row)
-        if not row.lstrip().startswith("|") or len(cells) != len(DELIVERY_HEADER):
+        if not row.lstrip().startswith("|") or len(cells) != len(header):
             continue
         updated = [
             escape_cell(new) if new is not None and (overwrite or not old) else old
@@ -320,20 +324,26 @@ def parse_time(raw):
     return datetime.datetime.fromisoformat(raw.replace("Z", "+00:00"))
 
 
+def collect_usage(targets, cwd=None, since=None, until=None):
+    argv = (["--cwd", cwd] if cwd else []) + (["--since", since] if since else [])
+    argv += (["--until", until] if until else []) + ["--"] + targets
+    try:
+        return usage.collect(usage.parse_args(argv))["aggregate"]
+    except FileNotFoundError as error:
+        raise OrchError(f"usage: {error}; pass the numbers yourself")
+    except usage.UsageError as error:
+        raise OrchError(f"usage: {error}")
+
+
 def cmd_delivery_record(args, repo):
     pr = repo.pr(args.pr, "body,state,mergedAt")
+    end = parse_time(pr["mergedAt"]) if pr.get("mergedAt") else datetime.datetime.now(datetime.timezone.utc)
     models = list(args.model or [])
     tokens = args.tokens
     tool_calls = args.tool_calls
     implementation = args.implementation_seconds
     if args.usage:
-        usage_args = usage.parse_args(
-            (["--cwd", args.usage_cwd] if args.usage_cwd else []) + ["--"] + args.usage
-        )
-        try:
-            aggregate = usage.collect(usage_args)["aggregate"]
-        except FileNotFoundError as error:
-            raise OrchError(f"usage: {error}; pass --model and --tokens yourself")
+        aggregate = collect_usage(args.usage, cwd=args.usage_cwd)
         models = models or aggregate["models"]
         tokens = aggregate["total_tokens"] if tokens is None else tokens
         tool_calls = aggregate["tool_calls"] if tool_calls is None else tool_calls
@@ -342,9 +352,14 @@ def cmd_delivery_record(args, repo):
     token_cell = None
     if tokens is not None:
         token_cell = str(tokens) + (f" ({tool_calls} tool calls)" if tool_calls is not None else "")
+    orchestrator_cell = None if args.orchestrator_tokens is None else str(args.orchestrator_tokens)
+    if args.orchestrator_usage and orchestrator_cell is None:
+        if not args.dispatched_at:
+            raise OrchError("--orchestrator-usage counts from the dispatch: pass --dispatched-at too")
+        orchestrator = collect_usage(args.orchestrator_usage, since=args.dispatched_at, until=end.isoformat())
+        orchestrator_cell = f"{orchestrator['total_tokens']} ({orchestrator['turns']} turns)"
     dispatch_cell = args.dispatch_to_merge
     if dispatch_cell is None and args.dispatched_at:
-        end = parse_time(pr["mergedAt"]) if pr.get("mergedAt") else datetime.datetime.now(datetime.timezone.utc)
         start = parse_time(args.dispatched_at)
         if start.tzinfo is None:
             start = start.astimezone()
@@ -358,19 +373,27 @@ def cmd_delivery_record(args, repo):
         dispatch_cell,
         args.defects_review,
         args.defects_acceptance,
+        orchestrator_cell,
     ]
     body, row = fill_delivery_record(pr["body"] or "", values, args.overwrite)
     if row is None:
         if not args.repair:
             raise OrchError(
-                "The PR body has no valid Delivery record table (## Delivery record with the six-column header); "
+                "The PR body has no valid Delivery record table (## Delivery record with the record header); "
                 "pass --repair to rewrite that section with these values"
             )
         body, row = rewrite_delivery_section(pr["body"] or "", values)
     changed = body != (pr["body"] or "")
     if changed and not args.dry_run:
         with_body_file(body, lambda path: gh(["pr", "edit", str(args.pr), "--repo", repo.selector, "--body-file", path], repo.cwd))
-    return {"pr": args.pr, "updated": changed and not args.dry_run, "changed": changed, "row": dict(zip(DELIVERY_HEADER, row))}
+    result = {"pr": args.pr, "updated": changed and not args.dry_run, "changed": changed, "row": dict(zip(DELIVERY_HEADER, row))}
+    unwritten = [name for name, value in zip(DELIVERY_HEADER[len(row):], values[len(row):]) if value is not None]
+    if unwritten:
+        result["notWritten"] = {
+            "columns": unwritten,
+            "reason": "the PR's table predates these columns; add them to its header, rule and row, then run again",
+        }
+    return result
 
 
 # --- review and comments ---------------------------------------------------------------------
@@ -968,6 +991,8 @@ def build_parser():
     p.add_argument("--implementation-seconds", type=float)
     p.add_argument("--defects-review")
     p.add_argument("--defects-acceptance")
+    p.add_argument("--orchestrator-usage", nargs="+", metavar="TARGET", help="The orchestrator's own session ID(s) or file(s) for usage.py; fills Orchestrator tokens with what it used from --dispatched-at to the merge (or now).")
+    p.add_argument("--orchestrator-tokens", type=int, help="The Orchestrator tokens cell, instead of --orchestrator-usage.")
     p.add_argument("--overwrite", action="store_true", help="Replace cells that already have text.")
     p.add_argument("--repair", action="store_true", help="If the section is missing or its table is broken, rewrite the section with these values.")
     p.add_argument("--dry-run", action="store_true")

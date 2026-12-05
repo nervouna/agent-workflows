@@ -13,6 +13,8 @@ DEFAULT_PI_AGENT_DIR = "~/.pi/agent"
 
 DEFAULT_CODEX_HOME = "~/.codex"
 
+DEFAULT_CLAUDE_CONFIG_DIR = "~/.claude"
+
 # Rollout items that are tool calls, and `codex exec --json` items that are.
 CODEX_ROLLOUT_TOOL_ITEMS = (
     "function_call",
@@ -42,12 +44,24 @@ PI_USAGE_FIELDS = (
     "output",
 )
 
+CLAUDE_CODE_USAGE_FIELDS = (
+    "input_tokens",
+    "cache_read_input_tokens",
+    "cache_creation_input_tokens",
+    "output_tokens",
+)
+
+
+class UsageError(ValueError):
+    pass
+
 
 def build_parser():
     parser = argparse.ArgumentParser(
         description=(
             "Summarize token usage, tool calls, models and duration of Pi sessions, "
-            "Codex sessions and Antigravity conversations as JSON."
+            "Codex sessions, Claude Code sessions and subagents, and Antigravity "
+            "conversations as JSON."
         ),
     )
     parser.add_argument(
@@ -75,6 +89,22 @@ def build_parser():
         help="Codex home directory. Default: $CODEX_HOME, else ~/.codex.",
     )
     parser.add_argument(
+        "--claude-config-dir",
+        help="Claude Code config directory. Default: $CLAUDE_CONFIG_DIR, else ~/.claude.",
+    )
+    parser.add_argument(
+        "--since",
+        help=(
+            "Count only usage recorded at or after this ISO time (no offset: local time). "
+            "With --until, measures one stretch of a long session, such as the orchestrator's "
+            "work on one PR."
+        ),
+    )
+    parser.add_argument(
+        "--until",
+        help="Count only usage recorded before this ISO time (no offset: local time).",
+    )
+    parser.add_argument(
         "--cwd",
         help=(
             "Directory the Pi session was started in: only sessions recorded for it match "
@@ -91,8 +121,9 @@ def build_parser():
         "targets",
         nargs="+",
         help=(
-            "Pi session ID (or unique prefix), Codex session ID, Antigravity conversation "
-            "ID, or the path of a session, transcript or `codex exec --json` .jsonl file."
+            "Pi session ID (or unique prefix), Codex session ID, Claude Code session ID or "
+            "subagent agentId, Antigravity conversation ID, or the path of a session, "
+            "transcript or `codex exec --json` .jsonl file."
         ),
     )
     return parser
@@ -247,6 +278,27 @@ def find_codex_rollouts(session_id, codex_home):
     return sorted(set(matches))
 
 
+def resolve_claude_config_dir(claude_config_dir):
+    if claude_config_dir:
+        return expand(claude_config_dir)
+    env_dir = os.environ.get("CLAUDE_CONFIG_DIR")
+    if env_dir:
+        return expand(env_dir)
+    return expand(DEFAULT_CLAUDE_CONFIG_DIR)
+
+
+def find_claude_code_transcripts(target, config_dir):
+    """A subagent's transcript (projects/<project>/<session>/subagents/agent-<agentId>.jsonl)
+    or a session's own (projects/<project>/<session>.jsonl)."""
+    if not target or any(ch in target for ch in "*?[]/\\"):
+        return []
+    projects = os.path.join(config_dir, "projects")
+    agent_id = target[len("agent-"):] if target.startswith("agent-") else target
+    matches = glob.glob(os.path.join(projects, "*", "*", "subagents", f"agent-{agent_id}.jsonl"))
+    matches += glob.glob(os.path.join(projects, "*", f"{target}.jsonl"))
+    return sorted(set(matches))
+
+
 def resolve_transcript_path(target, args):
     if os.path.isfile(target):
         return os.path.basename(target), target
@@ -273,9 +325,14 @@ def resolve_transcript_path(target, args):
     rollouts = find_codex_rollouts(target, codex_home)
     if rollouts:
         return target, rollouts
+    claude_dir = resolve_claude_config_dir(getattr(args, "claude_config_dir", None))
+    claude_transcripts = find_claude_code_transcripts(target, claude_dir)
+    if claude_transcripts:
+        return target, claude_transcripts
     raise FileNotFoundError(
         f"Transcript or session not found for {target} (Pi sessions searched in "
-        f"{session_dir}, Codex sessions in {codex_home})"
+        f"{session_dir}, Codex sessions in {codex_home}, Claude Code sessions in "
+        f"{os.path.join(claude_dir, 'projects')})"
     )
 
 
@@ -286,6 +343,46 @@ def parse_timestamp(raw_value):
     if raw_value.endswith("Z"):
         normalized = raw_value[:-1] + "+00:00"
     return datetime.fromisoformat(normalized)
+
+
+def aware(parsed):
+    return parsed if parsed.tzinfo is not None else parsed.astimezone()
+
+
+def parse_window(since, until):
+    """(since, until) as aware datetimes, or None when neither is given."""
+    if not since and not until:
+        return None
+    try:
+        window = tuple(aware(parse_timestamp(raw)) if raw else None for raw in (since, until))
+    except ValueError as error:
+        raise UsageError(f"--since/--until: {error}")
+    if window[0] and window[1] and window[1] <= window[0]:
+        raise UsageError("--until must be later than --since")
+    return window
+
+
+def record_time(raw_timestamp):
+    try:
+        parsed = parse_timestamp(raw_timestamp)
+    except (TypeError, ValueError):
+        return None
+    return aware(parsed) if parsed is not None else None
+
+
+def in_window(raw_timestamp, window):
+    if window is None:
+        return True
+    moment = record_time(raw_timestamp)
+    if moment is None:
+        return False
+    since, until = window
+    return (since is None or moment >= since) and (until is None or moment < until)
+
+
+def before_window(raw_timestamp, window):
+    moment = record_time(raw_timestamp)
+    return moment is not None and window[0] is not None and moment < window[0]
 
 
 def read_int(mapping, key):
@@ -346,7 +443,7 @@ def format_duration(bounds):
     return round((bounds["latest"] - bounds["earliest"]).total_seconds(), 1)
 
 
-def summarize_antigravity_transcript(conversation_id, records):
+def summarize_antigravity_transcript(conversation_id, records, window=None):
     models = []
     turns = 0
     tool_calls = 0
@@ -363,6 +460,8 @@ def summarize_antigravity_transcript(conversation_id, records):
     }
 
     for step in records:
+        if not in_window(step.get("created_at"), window):
+            continue
         update_time_bounds(step.get("created_at"), bounds)
 
         if step.get("source") != "MODEL":
@@ -404,7 +503,7 @@ def summarize_antigravity_transcript(conversation_id, records):
     }
 
 
-def summarize_pi_session(conversation_id, records):
+def summarize_pi_session(conversation_id, records, window=None):
     resolved_id = conversation_id
     models = []
     turns = 0
@@ -422,14 +521,19 @@ def summarize_pi_session(conversation_id, records):
     }
 
     for entry in records:
-        update_time_bounds(entry.get("timestamp"), bounds)
         entry_type = entry.get("type")
 
         if entry_type == "session":
             header_id = entry.get("id")
             if header_id:
                 resolved_id = header_id
+            if window is None:
+                update_time_bounds(entry.get("timestamp"), bounds)
             continue
+
+        if not in_window(entry.get("timestamp"), window):
+            continue
+        update_time_bounds(entry.get("timestamp"), bounds)
 
         if entry_type == "message":
             message = entry.get("message")
@@ -518,20 +622,36 @@ def empty_summary(conversation_id):
     }
 
 
-def summarize_codex_rollout(conversation_id, records):
+def summarize_codex_rollout(conversation_id, records, window=None):
     """A Codex rollout file: token_count events carry cumulative usage, where
-    input_tokens includes cached_input_tokens and total = input + output."""
+    input_tokens includes cached_input_tokens and total = input + output. With a window,
+    the usage is the last total inside it minus the last total before it."""
     summary = empty_summary(conversation_id)
     bounds = {"earliest": None, "latest": None, "started_at": None, "ended_at": None}
     totals = None
+    baseline = None
     for record in records:
-        update_time_bounds(record.get("timestamp"), bounds)
         payload = record.get("payload")
+        record_type = record.get("type")
+        if record_type == "session_meta" and isinstance(payload, dict) and payload.get("id"):
+            summary["conversation_id"] = payload["id"]
+        if not in_window(record.get("timestamp"), window):
+            if (
+                window is not None
+                and record_type == "event_msg"
+                and isinstance(payload, dict)
+                and payload.get("type") == "token_count"
+                and isinstance(payload.get("info"), dict)
+                and isinstance(payload["info"].get("total_token_usage"), dict)
+                and before_window(record.get("timestamp"), window)
+            ):
+                baseline = payload["info"]["total_token_usage"]
+            continue
+        update_time_bounds(record.get("timestamp"), bounds)
         if not isinstance(payload, dict):
             continue
-        record_type = record.get("type")
-        if record_type == "session_meta" and payload.get("id"):
-            summary["conversation_id"] = payload["id"]
+        if record_type == "session_meta":
+            continue
         elif record_type == "turn_context":
             model_name = payload.get("model")
             if model_name and model_name not in summary["models"]:
@@ -549,11 +669,16 @@ def summarize_codex_rollout(conversation_id, records):
                 summary["turns"] += 1
                 summary["last_context_tokens"] = read_int(last, "input_tokens")
     if totals:
-        apply_codex_usage(summary, totals)
+        apply_codex_usage(summary, subtract_usage(totals, baseline) if baseline else totals)
     summary["started_at"] = bounds["started_at"]
     summary["ended_at"] = bounds["ended_at"]
     summary["duration_seconds"] = format_duration(bounds)
     return summary
+
+
+def subtract_usage(totals, baseline):
+    keys = set(totals) | set(baseline)
+    return {key: max(0, read_int(totals, key) - read_int(baseline, key)) for key in keys}
 
 
 def apply_codex_usage(summary, usage):
@@ -567,8 +692,13 @@ def apply_codex_usage(summary, usage):
     summary["total_tokens"] += read_int(usage, "total_tokens") or total_input + output
 
 
-def summarize_codex_exec_output(conversation_id, records):
+def summarize_codex_exec_output(conversation_id, records, window=None):
     """`codex exec --json` output: usage per turn, no model or timestamps."""
+    if window is not None:
+        raise UsageError(
+            f"{conversation_id}: `codex exec --json` output has no timestamps, so "
+            "--since/--until cannot apply; pass the session's rollout instead"
+        )
     summary = empty_summary(conversation_id)
     for record in records:
         record_type = record.get("type")
@@ -582,6 +712,82 @@ def summarize_codex_exec_output(conversation_id, records):
             item = record.get("item")
             if isinstance(item, dict) and item.get("type") in CODEX_EXEC_TOOL_ITEMS:
                 summary["tool_calls"] += 1
+    return summary
+
+
+def is_claude_code_transcript(records):
+    return any(
+        record.get("type") in ("user", "assistant")
+        and isinstance(record.get("message"), dict)
+        and "uuid" in record
+        and "sessionId" in record
+        for record in records
+    )
+
+
+def summarize_claude_code(conversation_id, records, window=None):
+    """A Claude Code session or subagent transcript. One API response is written as several
+    records, one per content block, that repeat its message id and usage, so usage counts
+    once per message id. A session file can also hold subagent (sidechain) records; those
+    belong to the subagent and are left out when the file has main-thread records."""
+    summary = empty_summary(conversation_id)
+    bounds = {"earliest": None, "latest": None, "started_at": None, "ended_at": None}
+    main_thread = any(
+        record.get("type") == "assistant" and not record.get("isSidechain") for record in records
+    )
+    usage_by_message = {}
+    order = []
+    tool_ids = set()
+    unnamed_tool_calls = 0
+    for record in records:
+        if main_thread and record.get("isSidechain"):
+            continue
+        if not in_window(record.get("timestamp"), window):
+            continue
+        update_time_bounds(record.get("timestamp"), bounds)
+        message = record.get("message")
+        if record.get("type") != "assistant" or not isinstance(message, dict):
+            continue
+        model_name = message.get("model")
+        if not model_name or model_name.startswith("<"):
+            continue
+        if model_name not in summary["models"]:
+            summary["models"].append(model_name)
+        content = message.get("content")
+        if isinstance(content, list):
+            for block in content:
+                if isinstance(block, dict) and block.get("type") == "tool_use":
+                    if block.get("id"):
+                        tool_ids.add(block["id"])
+                    else:
+                        unnamed_tool_calls += 1
+        key = message.get("id") or record.get("requestId") or record.get("uuid")
+        usage = message.get("usage")
+        if isinstance(usage, dict) and has_any_field(usage, CLAUDE_CODE_USAGE_FIELDS):
+            if key not in usage_by_message:
+                order.append(key)
+            usage_by_message[key] = usage
+    for key in order:
+        usage = usage_by_message[key]
+        step_input = read_int(usage, "input_tokens")
+        step_cache_read = read_int(usage, "cache_read_input_tokens")
+        step_cache_write = read_int(usage, "cache_creation_input_tokens")
+        summary["turns"] += 1
+        summary["input_tokens"] += step_input
+        summary["cache_read_tokens"] += step_cache_read
+        summary["cache_write_tokens"] += step_cache_write
+        summary["output_tokens"] += read_int(usage, "output_tokens")
+        summary["last_context_tokens"] = step_input + step_cache_read + step_cache_write
+    summary["tool_calls"] = len(tool_ids) + unnamed_tool_calls
+    summary["total_tokens"] = (
+        summary["input_tokens"]
+        + summary["cache_read_tokens"]
+        + summary["cache_write_tokens"]
+        + summary["output_tokens"]
+    )
+    summary["started_at"] = bounds["started_at"]
+    summary["ended_at"] = bounds["ended_at"]
+    summary["duration_seconds"] = format_duration(bounds)
     return summary
 
 
@@ -614,27 +820,30 @@ def summarized_sources(paths, codex_home=None):
     return tuple(sorted(set(os.path.realpath(source) for source in sources)))
 
 
-def summarize_file(conversation_id, path, codex_home=None):
+def summarize_file(conversation_id, path, codex_home=None, window=None):
     records = load_jsonl(path)
     if is_codex_rollout(records):
-        return summarize_codex_rollout(conversation_id, records)
+        return summarize_codex_rollout(conversation_id, records, window)
     if is_codex_exec_output(records):
-        summary = summarize_codex_exec_output(conversation_id, records)
+        thread = summarize_codex_exec_output(conversation_id, records)["conversation_id"]
         # The session's rollout has the model and timestamps; prefer it when present.
-        rollouts = find_codex_rollouts(summary["conversation_id"], resolve_codex_home(codex_home))
+        rollouts = find_codex_rollouts(thread, resolve_codex_home(codex_home))
         if rollouts:
-            return summarize_transcript(summary["conversation_id"], rollouts, codex_home)
-        return summary
+            return summarize_transcript(thread, rollouts, codex_home, window)
+        return summarize_codex_exec_output(conversation_id, records, window)
+    if is_claude_code_transcript(records):
+        return summarize_claude_code(conversation_id, records, window)
     if is_pi_session(records):
-        return summarize_pi_session(conversation_id, records)
-    return summarize_antigravity_transcript(conversation_id, records)
+        return summarize_pi_session(conversation_id, records, window)
+    return summarize_antigravity_transcript(conversation_id, records, window)
 
 
-def summarize_transcript(conversation_id, paths, codex_home=None):
+def summarize_transcript(conversation_id, paths, codex_home=None, window=None):
     if isinstance(paths, str):
         paths = [paths]
     return merge_summaries(
-        conversation_id, [summarize_file(conversation_id, path, codex_home) for path in paths]
+        conversation_id,
+        [summarize_file(conversation_id, path, codex_home, window) for path in paths],
     )
 
 
@@ -676,7 +885,9 @@ def build_aggregate(summaries):
 
 
 def collect(args):
-    """Summarize args.targets; raises FileNotFoundError unless args.allow_missing."""
+    """Summarize args.targets; raises FileNotFoundError unless args.allow_missing, and
+    UsageError for a time window that cannot apply."""
+    window = parse_window(getattr(args, "since", None), getattr(args, "until", None))
     summaries = []
     missing = []
     seen = set()
@@ -694,12 +905,16 @@ def collect(args):
         if key in seen:
             continue
         seen.add(key)
-        summaries.append(summarize_transcript(conversation_id, paths, getattr(args, "codex_home", None)))
+        summaries.append(
+            summarize_transcript(conversation_id, paths, getattr(args, "codex_home", None), window)
+        )
 
     payload = {
         "conversations": summaries,
         "aggregate": build_aggregate(summaries),
     }
+    if window is not None:
+        payload["window"] = {"since": args.since, "until": args.until}
     if args.allow_missing:
         payload["missing"] = missing
     return payload
@@ -709,7 +924,7 @@ def main():
     args = parse_args()
     try:
         payload = collect(args)
-    except FileNotFoundError as error:
+    except (FileNotFoundError, UsageError) as error:
         print(str(error), file=sys.stderr)
         sys.exit(1)
     print(json.dumps(payload, indent=2))
