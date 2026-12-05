@@ -1068,12 +1068,16 @@ def parse_transcript(path):
         "recognized": False,
         # Claude Code's Bash tool keeps a `cd` for the next call; a Codex command starts afresh.
         "cwd_persists": False,
+        # Paths of file tool calls that came back as errors (a file that does not exist): they
+        # read nothing.
+        "failed": [],
     }
     path = Path(path)
     if not path.is_file():
         return out
     raw = path.read_text(encoding="utf-8", errors="replace")
     started = set()
+    file_calls = {}
     last_message = ""
     for line in raw.splitlines():
         line = line.strip()
@@ -1092,9 +1096,16 @@ def parse_transcript(path):
             for block in event["message"].get("content") or []:
                 if isinstance(block, dict) and block.get("type") == "tool_use":
                     out["tool_calls"] += 1
-                    claude_tool(out, block.get("name") or "", block.get("input") or {})
+                    named = claude_tool(out, block.get("name") or "", block.get("input") or {})
+                    if named is not None:
+                        file_calls[block.get("id")] = named
                 elif isinstance(block, dict) and block.get("type") == "text":
                     last_message = block.get("text") or last_message
+        elif kind == "user" and isinstance(event.get("message"), dict):
+            for block in event["message"].get("content") or []:
+                if (isinstance(block, dict) and block.get("type") == "tool_result" and block.get("is_error")
+                        and block.get("tool_use_id") in file_calls):
+                    out["failed"].append(file_calls.pop(block["tool_use_id"]))
         elif kind == "result":
             out["recognized"] = True
             if isinstance(event.get("result"), str):
@@ -1134,12 +1145,16 @@ def parse_transcript(path):
 
 
 def claude_tool(out, name, args):
+    """Records one Claude Code tool call; returns the path a file tool named, if any."""
     if name == "Read":
         out["reads"].append(str(args.get("file_path") or ""))
+        return out["reads"][-1]
     elif name in ("Edit", "Write", "MultiEdit", "NotebookEdit"):
         out["writes"].append(str(args.get("file_path") or args.get("notebook_path") or ""))
+        return out["writes"][-1]
     elif name in ("Grep", "Glob"):
         out["searches"].append(str(args.get("path") or args.get("pattern") or ""))
+        return out["searches"][-1]
     elif name == "Bash":
         out["shells"].append(str(args.get("command") or ""))
     elif name == "Skill":
@@ -1346,7 +1361,11 @@ def audit_run(parsed, repo, all_texts, present, work=None):
             opened.update(hits)
         elif name:
             outside_skills.add(name)
+    failed = list(parsed.get("failed", []))
     for path in parsed["reads"] + parsed["writes"] + parsed["searches"]:
+        if path in failed:
+            failed.remove(path)  # the call came back as an error and read nothing
+            continue
         if path and path_leak(path, prefixes[0], prefixes, work_prefixes)[1]:
             leaks.append(path)
     cwd = None

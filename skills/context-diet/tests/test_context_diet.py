@@ -269,6 +269,24 @@ class Transcripts(unittest.TestCase):
         codex = dict(claude, cwd_persists=False, shells=["cd src/agent", "grep -n x ../runs.ts"])
         self.assertEqual(cd.audit_run(codex, Path(repo), {}, set(), Path("/w"))["leaks"], ["../runs.ts"])
 
+    def test_a_file_call_that_failed_is_no_leak(self):
+        transcript = Path(tempfile.mkdtemp()) / "t.jsonl"
+        self.addCleanup(shutil.rmtree, str(transcript.parent))
+        missing, real = "/w/ios/Run.swift", "/w/base/AGENTS.md"
+        events = [
+            {"type": "assistant", "message": {"content": [
+                {"type": "tool_use", "id": "a", "name": "Edit", "input": {"file_path": missing}},
+                {"type": "tool_use", "id": "b", "name": "Read", "input": {"file_path": real}}]}},
+            {"type": "user", "message": {"content": [
+                {"type": "tool_result", "tool_use_id": "a", "is_error": True, "content": "File does not exist."},
+                {"type": "tool_result", "tool_use_id": "b", "is_error": False, "content": "text"}]}},
+        ]
+        transcript.write_text("".join(json.dumps(e) + "\n" for e in events))
+        parsed = cd.parse_transcript(transcript)
+        self.assertEqual(parsed["failed"], [missing])
+        audit = cd.audit_run(parsed, Path("/w/runs/x/repo"), {}, set(), Path("/w"))
+        self.assertEqual(audit["leaks"], [real])
+
     def test_place_never_writes_through_a_link(self):
         with tempfile.TemporaryDirectory() as tmp:
             tmp = Path(tmp)
