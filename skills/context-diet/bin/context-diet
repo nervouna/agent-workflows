@@ -1128,14 +1128,17 @@ def mentions(command, path, prefixes):
     return False
 
 
-def resolve_path(token, repo):
-    """An absolute, normalized path for a path the agent named, relative ones taken from the
-    repository; None when it starts with a variable that cannot be expanded."""
-    path = os.path.expanduser(os.path.expandvars(token))
+def resolve_path(token, base):
+    """An absolute, normalized path for a path the agent named, relative ones taken from `base`;
+    None when it starts with a variable that cannot be expanded. `$PWD` is `base` and `$HOME` the
+    home folder; other variables were the agent's shell's, not this process's."""
+    path = re.sub(r"\$(?:\{PWD\}|PWD\b)", lambda _: str(base), token)
+    path = re.sub(r"\$(?:\{HOME\}|HOME\b)", lambda _: os.path.expanduser("~"), path)
+    path = os.path.expanduser(path)
     if path.startswith("$"):
         return None
     if not path.startswith("/"):
-        path = os.path.join(str(repo), path)
+        path = os.path.join(str(base), path)
     return os.path.normpath(path)
 
 
@@ -1233,11 +1236,12 @@ def shell_leaks(text, repo, repo_prefixes, work_prefixes, cwd=None, depth=0):
         for match in ABSOLUTE_PATH.findall(body):
             if path_leak(match, cwd, repo_prefixes, work_prefixes)[1]:
                 found.append(match)
-    command_next, cd_next = True, False
+    command_next, cd_next, previous = True, False, ""
     for word in shell_words(text):
         if word and set(word) <= SHELL_OPERATOR:
-            command_next, cd_next = word not in REDIRECTS, False
+            command_next, cd_next, previous = word not in REDIRECTS, False, ""
             continue
+        previous, flag = word, previous
         if cd_next:
             cd_next = False
             resolved, leak = path_leak(word, cwd, repo_prefixes, work_prefixes)
@@ -1250,7 +1254,9 @@ def shell_leaks(text, repo, repo_prefixes, work_prefixes, cwd=None, depth=0):
         if is_command and word == "cd":
             cd_next = True
             continue
-        if depth < 3 and any(c.isspace() for c in word):
+        # An inner script is the argument of a shell's `-c` (`bash -lc '...'`); other words with
+        # spaces, such as a grep pattern, are not commands.
+        if depth < 3 and re.fullmatch(r"-[A-Za-z]*c", flag) and any(c.isspace() for c in word):
             found.extend(shell_leaks(word, repo, repo_prefixes, work_prefixes, cwd, depth + 1)[0])
             continue
         # Outside the copy every argument may name a file there, slash or not.

@@ -249,6 +249,9 @@ class Transcripts(unittest.TestCase):
         self.assertEqual(leaks("python3 - <<'EOF'\nprint(open('/w/base/AGENTS.md').read())\nEOF"), ["/w/base/AGENTS.md"])
         self.assertEqual(leaks("cat <<<x\ncat ../../../base/AGENTS.md"), ["../../../base/AGENTS.md"])
         self.assertEqual(leaks("cat <<<'../plan.json'"), ["../plan.json"])
+        self.assertEqual(leaks('cd "$PWD"; grep -n "a\\|b" src/a.ts'), [])
+        self.assertEqual(leaks('grep -n "RunRecord\\|from \\"../runs" src/agent/handler.ts'), [])
+        self.assertEqual(leaks('cd "$PWD/../../.."; cat plan.json'), ["plan.json"])
 
     def test_claude_code_shells_keep_their_directory_between_calls(self):
         repo = "/w/runs/x/repo"
