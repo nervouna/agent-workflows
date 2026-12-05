@@ -8,11 +8,11 @@ English | [简体中文](README.zh-CN.md)
 
 ![Agent Workflows](docs/images/banner.jpg)
 
-Reusable workflow skills for AI coding agents, installed with the [Vercel Skills CLI](https://github.com/vercel-labs/skills), and a read-only command that audits a local Codex home (`~/.codex`). The skills are instructions written for Codex; they do not install tools or grant an agent new capabilities.
+Reusable workflow skills for AI coding agents such as Claude Code and Codex, installed with the [Vercel Skills CLI](https://github.com/vercel-labs/skills), and a read-only command that audits a local Codex home (`~/.codex`). A skill is a `SKILL.md` file of instructions, sometimes with helper scripts; it does not install tools or grant an agent new capabilities.
 
 ## Status
 
-This is a personal project: the workflows its author uses with Codex, published so others can install the ones that fit. Several skills assume the author's environment (macOS, mise, uv, Xcode), and each one lists its prerequisites in the [skill catalog](skills/README.md). Installing skills needs Node.js, npm (with `npx`), Git and an agent that supports skills; the audit tool needs Python 3.12 or later and `uv`. No API key or account is needed to install anything here. The documentation is in Chinese and English; the skills themselves are in English.
+This is a personal project: the workflows its author uses with Claude Code and Codex, published so others can install the ones that fit. Several skills assume the author's environment (macOS, mise, uv, Xcode), and some still rely on one agent's own features; the [skill catalog](skills/README.md) lists each skill's prerequisites. Installing skills needs Node.js, npm (with `npx`), Git and an agent that supports skills; the audit tool needs Python 3.12 or later and `uv`. No API key or account is needed to install anything here. The documentation is in Chinese and English; the skills themselves are in English.
 
 Releases are source only. Skills install straight from the repository's `main` branch, and the audit tool runs from a checkout.
 
@@ -37,10 +37,12 @@ Read a skill's `SKILL.md` before installing it, to check that its permissions an
 
 ## Install skills
 
-Install one skill for the current user's Codex:
+Install one skill for the current user, for Claude Code, Codex or both:
 
 ```sh
+npx skills add nervouna/agent-workflows --skill app-icon-design -a claude-code -g
 npx skills add nervouna/agent-workflows --skill app-icon-design -a codex -g
+npx skills add nervouna/agent-workflows --skill app-icon-design -a claude-code -a codex -g
 ```
 
 Other forms:
@@ -48,13 +50,20 @@ Other forms:
 ```sh
 # List the skills, or choose interactively for the current project
 npx skills add nervouna/agent-workflows --list
-npx skills add nervouna/agent-workflows -a codex
+npx skills add nervouna/agent-workflows -a claude-code -a codex
 
 # Install every public skill into the current project
-npx skills add nervouna/agent-workflows --skill '*' -a codex
+npx skills add nervouna/agent-workflows --skill '*' -a claude-code -a codex
 ```
 
-Project installs go to `.agents/skills/`, global installs (`-g`) to `~/.agents/skills/`. Quote `'*'` so the shell does not expand it. Check for skills with the same name and for your own edits before installing, then confirm in a new agent task that the skill is available. With a local clone, you can pass the clone's absolute path instead of `nervouna/agent-workflows`. Run `npm view skills engines` for the CLI's Node.js requirement.
+Where the files go:
+
+| Agent | Project install | Global install (`-g`) |
+| --- | --- | --- |
+| Claude Code (`-a claude-code`) | `.claude/skills/` | `$CLAUDE_CONFIG_DIR/skills/`, by default `~/.claude/skills/` |
+| Codex (`-a codex`) | `.agents/skills/` | `~/.agents/skills/` |
+
+With both agents, the CLI keeps one copy in the `.agents/skills/` directory and links Claude Code's entry to it. A project install also writes a `skills-lock.json` to the project root. Quote `'*'` so the shell does not expand it. Check for skills with the same name and for your own edits before installing, then confirm in a new agent session that the skill is available. With a local clone, you can pass the clone's absolute path instead of `nervouna/agent-workflows`. Run `npm view skills engines` for the CLI's Node.js requirement.
 
 The repository also has an internal skill in `.agents/skills/` for its own maintenance. It is not part of the public catalog; `metadata.internal: true` only hides it from default discovery. To install the public skills in bulk, use `--skill '*'`, not `--all`.
 
@@ -86,6 +95,7 @@ The command exits with 1 if any check fails. See the [audit runbook](docs/runboo
 uv run pytest
 uv run ruff format --check .
 uv run ruff check .
+git diff --check
 ```
 
 The tests check skill names, frontmatter, catalog links, self-contained skill directories and the bundled licenses, plus the audit command. `hooks/pre-commit` runs `gitleaks protect --staged --redact` and needs `gitleaks` installed. The [skill distribution runbook](docs/runbooks/skill-distribution.md) describes an isolated installation check.
