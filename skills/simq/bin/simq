@@ -42,6 +42,7 @@ SIMQ_DISPLAY = os.environ.get("SIMQ_COMMAND") or '"%s"' % os.path.abspath(sys.ar
 EXIT_SIMQ = 125  # simq's own failures, as `timeout` and `env` do
 POLL = 1.0  # seconds between queue checks
 GRACE = 30  # seconds a signalled command gets to exit before SIGKILL
+LEFTOVER_GRACE = 5  # seconds what the command left running gets after SIGTERM, before SIGKILL
 SERVED_TTL = 86400  # seconds a session's last turn is remembered
 
 
@@ -374,8 +375,9 @@ class Run:
                      "queued": time.time(), "started": time.time(), "phase": "waiting",
                      "booted_by_simq": False}
 
-    # Signals: while the command runs, pass them on and keep waiting for it; before and
-    # after, unwind to the cleanup in main().
+    # Signals: while the command runs, pass them on to its process group and keep waiting for
+    # it; before and after, unwind to the cleanup in main(). The group is the command's own, so
+    # a terminal's Ctrl-C reaches only simq, which passes it on.
     def on_signal(self, signum, frame):
         self.signals.append(signum)
         if self.closing:
@@ -383,22 +385,17 @@ class Run:
         if self.signal_time is None:
             self.signal_time = time.monotonic()
         if self.child is not None and self.child.poll() is None:
-            if len(self.signals) > 1:
-                self.child.kill()
-            elif not (signum == signal.SIGINT and self.terminal_sent_it()):
-                try:
-                    self.child.send_signal(signum)
-                except ProcessLookupError:
-                    pass
+            self.signal_group(signal.SIGKILL if len(self.signals) > 1 else signum)
             return
         raise Interrupted(signum)
 
-    @staticmethod
-    def terminal_sent_it():
-        # Ctrl-C reaches the whole foreground process group, the command included.
+    def signal_group(self, signum):
+        """Signal the command's process group; False when none of it is left to signal."""
         try:
-            return os.tcgetpgrp(0) == os.getpgrp()
+            os.killpg(self.child.pid, signum)
+            return True
         except OSError:
+            # ESRCH: the group is empty. macOS answers EPERM for a group of zombies only.
             return False
 
     def device_users(self):
@@ -513,8 +510,12 @@ class Run:
         self.info["phase"] = "running"
         self.save()
         env = dict(os.environ, SIMQ_SLOT=str(self.slot), SIMQ_DEVICE=self.device["udid"])
+        # A process group of its own, so that signals and the final cleanup reach whatever the
+        # command starts, including what outlives it. Being outside the terminal's foreground
+        # group, it would stop on reading the terminal, so it reads /dev/null instead.
         try:
-            self.child = subprocess.Popen(self.command, env=env)
+            self.child = subprocess.Popen(self.command, env=env, preexec_fn=os.setpgrp,
+                                          stdin=subprocess.DEVNULL if os.isatty(0) else None)
         except FileNotFoundError:
             say("command not found: %s" % self.command[0])
             return 127
@@ -528,8 +529,31 @@ class Run:
             except subprocess.TimeoutExpired:
                 if self.signal_time is not None and time.monotonic() - self.signal_time > GRACE:
                     say("the command is still running %ds after the signal; killing it" % GRACE)
-                    self.child.kill()
+                    self.signal_group(signal.SIGKILL)
         return 128 - rc if rc < 0 else rc
+
+    def stop_leftovers(self):
+        """Stop what is left of the command's process group, before its device and slot go."""
+        if self.child is None:
+            return
+        self.child.poll()  # reap the command itself, so that it no longer counts
+        if not self.signal_group(0):
+            return
+        say("stopping processes the command left running")
+        self.signal_group(signal.SIGTERM)
+        deadline = time.monotonic() + LEFTOVER_GRACE
+        while time.monotonic() < deadline:
+            time.sleep(0.1)
+            self.child.poll()
+            if not self.signal_group(0):
+                return
+        say("they are still running %ds after SIGTERM; killing them" % LEFTOVER_GRACE)
+        self.signal_group(signal.SIGKILL)
+        for _ in range(20):
+            time.sleep(0.05)
+            self.child.poll()
+            if not self.signal_group(0):
+                return
 
     def stop_aux(self):
         if self.aux is not None and self.aux.poll() is None:
@@ -543,6 +567,7 @@ class Run:
         for s in (signal.SIGINT, signal.SIGTERM, signal.SIGHUP):
             signal.signal(s, signal.SIG_IGN)
         self.stop_aux()
+        self.stop_leftovers()
         self.dequeue()
         if self.slot is None:
             return

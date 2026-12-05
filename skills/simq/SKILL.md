@@ -17,8 +17,8 @@ simq run --device <udid|name> -- <command...>
 
 1. Waits for a free slot, printing a status line every minute with the holders (pid, device, cwd, command).
 2. Boots the device and waits until it is up (`simctl bootstatus -b`).
-3. Runs the command with `$SIMQ_DEVICE` (the UDID) and `$SIMQ_SLOT` set.
-4. Shuts the device down, also after SIGINT, SIGTERM or SIGHUP, releases the slot, and exits with the command's status.
+3. Runs the command with `$SIMQ_DEVICE` (the UDID) and `$SIMQ_SLOT` set, in a process group of its own.
+4. Stops whatever the command left running in that group, shuts the device down, releases the slot, and exits with the command's status. It does this also after SIGINT, SIGTERM or SIGHUP.
 
 ```
 simq run --device "$UDID" -- xcodebuild test -scheme Alfred -destination "id=$UDID"
@@ -51,7 +51,8 @@ It refuses Bash commands that run `xcodebuild test` / `test-without-building`, `
 
 - Slots are `flock(2)` locks on `${XDG_STATE_HOME:-~/.local/state}/simq/slot-<n>.lock`; the kernel drops a lock when its holder exits, even on SIGKILL. Waiters hold a lock on their ticket under `waiters/`, so a killed waiter leaves the queue as well.
 - Sessions take turns, so one session's queued runs cannot keep another's short run waiting behind them. A free slot goes to a waiter of the session that holds the fewest slots, then of the session that got a slot longest ago, then to that session's oldest run; a session alone in the queue gets every free slot. A session is `$SIMQ_SESSION` if set, else `$CLAUDE_CODE_SESSION_ID`, which Claude Code sets; a run without either counts as a session of its own. Agents that set neither can export `SIMQ_SESSION` per session. When each session last got a slot is kept as file times under `served/` for a day.
+- The command runs in a process group of its own. simq passes SIGINT, SIGTERM and SIGHUP on to the whole group, kills it on a second signal or 30 s after the first, and when the command exits gives what is left of the group 5 s after SIGTERM before SIGKILL. Processes that leave the group (`setsid`, daemons started through launchd) are not tracked. When simq's stdin is a terminal the command reads `/dev/null`, since outside the terminal's foreground group a read would stop it.
 - `SIMQ_SLOTS` sets the slot count (default 2). Every session must agree on it; set it in the environment the agents run in, not per command.
 - `SIMQ_STATUS_INTERVAL` sets the seconds between waiting status lines (default 60).
 - `SIMQ_FAKE_DEVICE=1` skips simctl entirely (no lookup, boot or shutdown), for testing the queue.
-- Tests: `tests/test-queue.sh` (fake devices: slot cap, SIGKILL, exit status, signals, sessions taking turns, nesting) and `tests/test-guard.sh` (what the hook refuses and lets through, and how its message names simq; needs `jq`).
+- Tests: `tests/test-queue.sh` (fake devices: slot cap, SIGKILL, exit status, signals, leftover processes, sessions taking turns, nesting) and `tests/test-guard.sh` (what the hook refuses and lets through, and how its message names simq; needs `jq`).

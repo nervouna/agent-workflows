@@ -1,7 +1,8 @@
 #!/bin/bash
 # simq queue test with fake devices (SIMQ_FAKE_DEVICE=1: no simctl, no boot or shutdown):
 # the slot cap holds, a SIGKILLed holder or waiter frees its place, exit statuses pass through,
-# a signalled run still takes the shutdown step, sessions take turns, and nested or clashing runs are handled.
+# a signalled run still takes the shutdown step, what the command starts does not outlive the slot,
+# sessions take turns, and nested or clashing runs are handled.
 # Usage: tests/test-queue.sh   (state goes to a temp dir under $TMPDIR). Bash 3.2 compatible.
 set -u
 
@@ -14,6 +15,7 @@ failed=0
 
 cleanup() {
   [ -f "$T/a.pid" ] && kill "$(cat "$T/a.pid")" 2>/dev/null
+  for f in "$T"/left-*.pid; do [ -f "$f" ] && kill -9 "$(cat "$f")" 2>/dev/null; done
   jobs -p | xargs kill 2>/dev/null
   rm -rf "$T"
 }
@@ -31,6 +33,15 @@ wait_file() {
   local n=0
   while [ ! -e "$2" ] && [ "$n" -lt $(($1 * 10)) ]; do sleep 0.1; n=$((n + 1)); done
   [ -e "$2" ]
+}
+# True once process $1 is gone, waiting up to 1 s for it to be reaped.
+gone() {
+  local n=0
+  while kill -0 "$1" 2>/dev/null; do
+    [ "$n" -ge 10 ] && return 1
+    sleep 0.1
+    n=$((n + 1))
+  done
 }
 
 echo "== 4 concurrent runs, 2 slots"
@@ -110,6 +121,24 @@ rc=$?
 expect "SIGTERM: exit 143 (got $rc)" [ "$rc" -eq 143 ]
 expect "SIGTERM: the shutdown step still runs" grep -q 'skipping shutdown' "$T/term.log"
 expect "SIGTERM: the slot is released" grep -q 'released slot 1' "$T/term.log"
+
+echo "== what the command starts goes with it"
+# SIGTERM reaches the command's whole process group, not only the wrapper.
+"$SIMQ" run --device fake-x -- sh -c 'sleep 60 & echo $! >"$0/left-term.pid"; wait' "$T" >"$T/group.log" 2>&1 &
+tpid=$!
+wait_file 5 "$T/left-term.pid"
+sleep 0.5
+kill -TERM "$tpid"
+wait "$tpid"
+expect "SIGTERM reaches what the command started" gone "$(cat "$T/left-term.pid")"
+# The command exits and leaves a child behind that ignores SIGTERM.
+"$SIMQ" run --device fake-x -- sh -c 'trap "" TERM; sleep 60 & echo $! >"$0/left-exit.pid"' "$T" >"$T/left.log" 2>&1
+rc=$?
+expect "a command that leaves a child running still exits 0 (got $rc)" [ "$rc" -eq 0 ]
+expect "the child it left is gone when simq exits" gone "$(cat "$T/left-exit.pid")"
+expect "a child that ignores SIGTERM is killed" grep -q 'killing them' "$T/left.log"
+expect "it is stopped before the slot is released" \
+  awk '/left running/ { s = NR } /released slot/ { r = NR } END { exit !(s && r && s < r) }' "$T/left.log"
 
 echo "== sessions take turns"
 # One slot: A holds it and queues a second run, then B queues one. B goes first, as A had the last turn.
