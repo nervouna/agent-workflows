@@ -51,13 +51,25 @@ export function execCommand(command, args, options = {}) {
 			if (done) return;
 			done = true;
 			clearTimeout(timeoutTimer);
-			clearTimeout(forceKillTimer);
+			// A stopped command's group still gets SIGKILL when the grace runs out, after the result
+			// is in: a descendant that ignores SIGTERM would otherwise outlive it.
+			if (!killed || !groupAlive()) clearTimeout(forceKillTimer);
 			clearTimeout(closeTimer);
 			signal?.removeEventListener("abort", kill);
 			stdout += stdoutDecoder.end();
 			stderr += stderrDecoder.end();
 			if (extraStderr) stderr += extraStderr;
 			resolve({ stdout, stderr, code, killed, truncated });
+		};
+		// False once the group is empty; macOS answers EPERM for a group of zombies only.
+		const groupAlive = () => {
+			if (!groupKill || child?.pid === undefined) return false;
+			try {
+				process.kill(-child.pid, 0);
+				return true;
+			} catch {
+				return false;
+			}
 		};
 		const signalTree = (name) => {
 			if (groupKill && child.pid !== undefined) {
@@ -87,7 +99,7 @@ export function execCommand(command, args, options = {}) {
 			if (exitCode !== undefined) finishAfterClose();
 			forceKillTimer = setTimeout(() => {
 				signalTree("SIGKILL");
-				finishAfterClose();
+				if (!done) finishAfterClose();
 			}, KILL_GRACE_MS);
 			forceKillTimer.unref?.();
 		}

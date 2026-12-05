@@ -325,6 +325,37 @@ test("execCommand's timeout stops descendants that hold the output pipes, and do
 	assert.equal(alive(secondPid), false);
 });
 
+test("execCommand still kills a descendant that ignores SIGTERM after the result is in", async () => {
+	const alive = (pid) => {
+		try {
+			process.kill(pid, 0);
+			return true;
+		} catch {
+			return false;
+		}
+	};
+	// The command exits on SIGTERM; its descendant ignores SIGTERM and holds the output pipes.
+	const stubborn = `process.on("SIGTERM", () => {}); setTimeout(() => {}, 20000);`;
+	const leader = `const c = require("node:child_process").spawn(process.execPath, ["-e", ${JSON.stringify(stubborn)}], { stdio: "inherit" }); console.log("PID=" + c.pid); setTimeout(() => {}, 20000);`;
+	const started = Date.now();
+	const result = await execCommand(process.execPath, ["-e", leader], { timeout: 1000 });
+	const pid = Number(result.stdout.match(/PID=(\d+)/)?.[1]);
+	try {
+		assert.equal(result.killed, true);
+		assert.ok(Date.now() - started < 3000, `took ${Date.now() - started} ms`);
+		assert.equal(alive(pid), true, "the descendant survived SIGTERM");
+		const deadline = Date.now() + 8000;
+		while (alive(pid) && Date.now() < deadline) await new Promise((resolve) => setTimeout(resolve, 100));
+		assert.equal(alive(pid), false);
+	} finally {
+		try {
+			process.kill(pid, "SIGKILL");
+		} catch {
+			// Already gone.
+		}
+	}
+});
+
 test("delivery usage counts each session once, even when a resumed job shares it", () => {
 	const original = { jobId: "issue-7-r1", sessionId: "repo-issue-7-r1", worktreePath: "/wt" };
 	const resumed = { jobId: "issue-7-r2", sessionId: "repo-issue-7-r1", sessionFile: "/s/x_repo-issue-7-r1.jsonl", worktreePath: "/wt" };
