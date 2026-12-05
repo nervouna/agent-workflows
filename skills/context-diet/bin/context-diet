@@ -575,6 +575,36 @@ def tree_files(root):
     return out
 
 
+def symlinked_parent(root, rel):
+    """The first directory on the way from root to root/rel that is a symbolic link, or None.
+    Deleting or writing below such a link would reach outside root."""
+    current = Path(root)
+    for part in PurePosixPath(rel).parts[:-1]:
+        current = current / part
+        if current.is_symlink():
+            return current.relative_to(root).as_posix()
+    return None
+
+
+def place(src, root, rel):
+    """Copy src (a file or folder) to root/rel without following symbolic links out of root.
+    Returns a problem string instead of writing when rel goes through a link."""
+    link = symlinked_parent(root, rel)
+    if link:
+        return "{} goes through the symbolic link {}".format(rel, link)
+    target = Path(root) / rel
+    target.parent.mkdir(parents=True, exist_ok=True)
+    if target.is_symlink() or target.is_file():
+        target.unlink()
+    elif target.is_dir():
+        shutil.rmtree(str(target))
+    if Path(src).is_dir():
+        shutil.copytree(str(src), str(target), symlinks=True)
+    else:
+        shutil.copyfile(str(src), str(target))
+    return None
+
+
 def run_git(repo, *args, check=True):
     env = dict(os.environ, GIT_AUTHOR_DATE=FIXED_DATE, GIT_COMMITTER_DATE=FIXED_DATE)
     return subprocess.run(
@@ -645,6 +675,11 @@ def cmd_prepare(args):
     for name, cond in visible(plan["conditions"]).items():
         target = work / "conditions" / name
         shutil.copytree(str(base), str(target), symlinks=True)
+        for rel in list(cond.get("remove", [])) + list(cond.get("replace", {})):
+            link = symlinked_parent(target, rel)
+            if link:
+                raise PlanError("condition {}: {} goes through the symbolic link {}; name a path "
+                                "inside the repository instead".format(name, rel, link))
         for rel in cond.get("remove", []):
             victim = target / rel
             if victim.is_dir() and not victim.is_symlink():
@@ -652,8 +687,7 @@ def cmd_prepare(args):
             elif victim.exists() or victim.is_symlink():
                 victim.unlink()
         for dest, src in cond.get("replace", {}).items():
-            (target / dest).parent.mkdir(parents=True, exist_ok=True)
-            shutil.copyfile(str(work / src), str(target / dest))
+            place(work / src, target, dest)
         files = tree_files(target)
         changed = {p for p in set(base_files) | set(files) if base_files.get(p) != files.get(p)}
         stray = sorted(p for p in changed if not under(p, declared))
@@ -794,16 +828,15 @@ def run_one(work, plan, run):
             record["status"] = "done"
     probes = []
     for probe in task.get("probes", []) if record["status"] in ATTEMPT_STATUSES else []:
-        for src, dest in probe.get("copy", {}).items():
-            target = repo / dest
-            target.parent.mkdir(parents=True, exist_ok=True)
-            if (work / src).is_dir():
-                shutil.rmtree(str(target), ignore_errors=True)
-                shutil.copytree(str(work / src), str(target))
-            else:
-                shutil.copyfile(str(work / src), str(target))
         log_path = rdir / ("probe-" + probe["id"] + ".log")
-        outcome = execute(probe["run"], repo, log_path, probe.get("timeout", 900))
+        # The agent controls the repository, so a probe destination may now be a link out of it.
+        problems = [place(work / src, repo, dest) for src, dest in probe.get("copy", {}).items()]
+        problems = [p for p in problems if p]
+        if problems:
+            log_path.write_text("probe files not copied: {}\n".format("; ".join(problems)))
+            outcome = {"exit": 125, "timed_out": False}
+        else:
+            outcome = execute(probe["run"], repo, log_path, probe.get("timeout", 900))
         tail = log_path.read_bytes()[-4000:].decode("utf-8", "replace")
         probes.append(
             {
@@ -1092,33 +1125,109 @@ def mentions(command, path, prefixes):
     return False
 
 
-def to_rel(path, prefixes):
+def resolve_path(token, repo):
+    """An absolute, normalized path for a path the agent named, relative ones taken from the
+    repository; None when it starts with a variable that cannot be expanded."""
+    path = os.path.expanduser(os.path.expandvars(token))
+    if path.startswith("$"):
+        return None
+    if not path.startswith("/"):
+        path = os.path.join(str(repo), path)
+    return os.path.normpath(path)
+
+
+def inside(path, prefixes):
+    return any(path == p or path.startswith(p.rstrip("/") + "/") for p in prefixes)
+
+
+def to_rel(path, repo, prefixes):
     if not path:
         return None
-    if path.startswith("/"):
-        for prefix in prefixes:
-            if path.startswith(prefix + "/"):
-                return path[len(prefix) + 1 :]
+    resolved = resolve_path(path, repo)
+    if resolved is None:
         return None
-    rel = PurePosixPath(path).as_posix()
-    return rel[2:] if rel.startswith("./") else rel
+    for prefix in prefixes:
+        if resolved.startswith(prefix + "/"):
+            return resolved[len(prefix) + 1 :]
+    return None
 
 
-def outside_instruction_files(text, prefixes):
+SHELL_OPERATOR = set("();<>|&")
+REDIRECTS = {"<", ">", ">>", "<<", "<<<", ">&", "&>", ">|"}
+
+
+def shell_words(text):
+    lex = shlex.shlex(text, posix=True, punctuation_chars=True)
+    lex.whitespace_split = True
+    try:
+        return list(lex)
+    except ValueError:
+        return text.split()
+
+
+def path_like(piece):
+    return "/" in piece or piece.startswith(("~", ".")) or bool(INSTRUCTION_FILE.search(piece))
+
+
+def is_ancestor(path, prefixes):
+    return any(p.startswith(path.rstrip("/") + "/") for p in prefixes)
+
+
+def path_leak(token, cwd, repo_prefixes, work_prefixes):
+    """(resolved path or None, whether naming it is a leak). A leak is an instruction file outside
+    the copy, or a file of the experiment itself: the base tree, other conditions, other runs.
+    The copy's ancestors are not leaks by themselves (`cd ..`, `ls ..` show only names)."""
+    resolved = resolve_path(token, cwd)
+    if resolved is None:
+        return None, bool(INSTRUCTION_FILE.search(token))
+    if inside(resolved, repo_prefixes) or is_ancestor(resolved, repo_prefixes):
+        return resolved, False
+    leak = bool(INSTRUCTION_FILE.fullmatch(os.path.basename(resolved))) or inside(resolved, work_prefixes)
+    return resolved, leak
+
+
+def outside_paths(text, repo, repo_prefixes, work_prefixes, cwd=None, depth=0):
+    """Leaking paths named in a shell command. Relative paths resolve against the directory the
+    command has `cd`-ed to, starting at the copy; inner scripts (`bash -c '...'`) are followed."""
     found = []
-    for match in INSTRUCTION_FILE.finditer(text):
-        start = match.start()
-        while start > 0 and text[start - 1] in PATH_CHARS | {"{", "}", ":"}:
-            start -= 1
-        token = text[start : match.end()]
-        if token[:1] in ("/", "~", "$") and not any(token.startswith(p + "/") for p in prefixes):
-            found.append(token)
+    cwd = cwd or os.path.normpath(str(repo))
+    command_next, cd_next = True, False
+    for word in shell_words(text):
+        if word and set(word) <= SHELL_OPERATOR:
+            command_next, cd_next = word not in REDIRECTS, False
+            continue
+        if cd_next:
+            cd_next = False
+            resolved, leak = path_leak(word, cwd, repo_prefixes, work_prefixes)
+            if leak:
+                found.append(word)
+            cwd = resolved or cwd
+            continue
+        is_command = command_next
+        command_next = False
+        if is_command and word == "cd":
+            cd_next = True
+            continue
+        if depth < 3 and any(c.isspace() for c in word):
+            found.extend(outside_paths(word, repo, repo_prefixes, work_prefixes, cwd, depth + 1))
+            continue
+        # Outside the copy every argument may name a file there, slash or not.
+        any_argument = not is_command and not inside(cwd, repo_prefixes)
+        for piece in re.split(r"[=,]", word):
+            piece = piece.strip("'\"`")
+            if piece and not piece.startswith("-") and (any_argument or path_like(piece)):
+                if path_leak(piece, cwd, repo_prefixes, work_prefixes)[1]:
+                    found.append(piece)
     return found
 
 
-def audit_run(parsed, repo, all_texts, present):
-    """Which texts a run opened, which instruction files it read from outside its repository."""
-    prefixes = sorted({str(repo), os.path.realpath(str(repo))})
+def audit_run(parsed, repo, all_texts, present, work=None):
+    """Which texts a run opened, and which instruction or experiment files it reached outside
+    its repository copy."""
+    prefixes = [os.path.normpath(str(repo))]
+    if os.path.realpath(str(repo)) not in prefixes:
+        prefixes.append(os.path.realpath(str(repo)))
+    work_prefixes = sorted({os.path.normpath(str(work)), os.path.realpath(str(work))}) if work else []
     opened, missing, leaks, outside_skills = set(), set(), [], set()
 
     def note(rel):
@@ -1126,7 +1235,7 @@ def audit_run(parsed, repo, all_texts, present):
             (opened if rel in present else missing).add(rel)
 
     for path in parsed["reads"]:
-        note(to_rel(path, prefixes))
+        note(to_rel(path, repo, prefixes))
     for command in parsed["shells"]:
         for rel in all_texts:
             if mentions(command, rel, prefixes):
@@ -1138,8 +1247,11 @@ def audit_run(parsed, repo, all_texts, present):
             opened.update(hits)
         elif name:
             outside_skills.add(name)
-    for text in parsed["reads"] + parsed["writes"] + parsed["searches"] + parsed["shells"]:
-        leaks.extend(outside_instruction_files(text, prefixes))
+    for path in parsed["reads"] + parsed["writes"] + parsed["searches"]:
+        if path and path_leak(path, prefixes[0], prefixes, work_prefixes)[1]:
+            leaks.append(path)
+    for command in parsed["shells"]:
+        leaks.extend(outside_paths(command, repo, prefixes, work_prefixes))
     return {
         "opened": sorted(opened),
         "missing": sorted(missing),
@@ -1158,7 +1270,7 @@ def run_audits(work, plan):
         cond_tree = work / "conditions" / run["condition"]
         present = {p for p in texts if (cond_tree / p).is_file()}
         parsed = parse_transcript(rdir / "transcript.jsonl")
-        audit = audit_run(parsed, rdir / "repo", texts, present)
+        audit = audit_run(parsed, rdir / "repo", texts, present, work)
         audit.update(
             transcript=(rdir / "transcript.jsonl").is_file(),
             recognized=parsed["recognized"],
@@ -1458,8 +1570,8 @@ def cmd_score(args):
             len(unrecognized)))
     md.append("Opened counts explicit reads only: the Read tool, file paths in shell commands and "
               "Skill calls; searches and @-imports are not counted.")
-    md += ["", "## Leaks", "", "Instruction files read from outside the run's copy. Any leak invalidates "
-           "the result.", ""]
+    md += ["", "## Leaks", "", "Instruction files, or the experiment's own files, reached from outside the "
+           "run's copy. Any leak invalidates the result.", ""]
     leak_lines, other_lines = [], []
     for r in sorted(runs, key=lambda r: (r["task"], order.index(r["condition"]), r["rep"])):
         label = "{}/{}#{}".format(r["task"], r["condition"], r["rep"])

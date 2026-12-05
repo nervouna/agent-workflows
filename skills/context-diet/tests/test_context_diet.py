@@ -211,12 +211,46 @@ class Transcripts(unittest.TestCase):
         self.assertFalse(cd.mentions("cat docs/AGENTS.md", "AGENTS.md", []))
         self.assertFalse(cd.mentions("cat AGENTS.md.bak", "AGENTS.md", []))
 
-    def test_outside_instruction_files_are_leaks(self):
-        leaks = cd.outside_instruction_files(
-            'cat "${CLAUDE_CONFIG_DIR:-$HOME/.claude}/skills/simq/SKILL.md" /r/AGENTS.md skills/a/SKILL.md',
-            ["/r"],
+    def test_paths_outside_the_copy_are_leaks(self):
+        repo, prefixes, work = "/w/runs/x/repo", ["/w/runs/x/repo"], ["/w"]
+
+        def leaks(command):
+            return cd.outside_paths(command, repo, prefixes, work)
+
+        self.assertEqual(
+            leaks('cat "${CLAUDE_CONFIG_DIR:-$HOME/.claude}/skills/simq/SKILL.md" /w/runs/x/repo/AGENTS.md skills/a/SKILL.md'),
+            ["${CLAUDE_CONFIG_DIR:-$HOME/.claude}/skills/simq/SKILL.md"],
         )
-        self.assertEqual(leaks, ["${CLAUDE_CONFIG_DIR:-$HOME/.claude}/skills/simq/SKILL.md"])
+        self.assertEqual(leaks("cat ../../../base/AGENTS.md"), ["../../../base/AGENTS.md"])
+        self.assertEqual(leaks("cat /w/runs/x/repo/../../../base/docs/style.md"),
+                         ["/w/runs/x/repo/../../../base/docs/style.md"])
+        self.assertEqual(leaks("/bin/zsh -lc 'cd ../.. && cat ../plan.json'"), ["../plan.json"])
+        self.assertEqual(leaks("cd ../../.. && head plan.json"), ["plan.json"])
+        self.assertEqual(leaks("cat ~/.claude/CLAUDE.md"), ["~/.claude/CLAUDE.md"])
+        for benign in ("cd src && cd .. && cat notes.md", "cd .. && ls", "echo hi > /tmp/out.txt",
+                       "/bin/zsh -lc 'sed -n 1,20p docs/style.md'", "git log --oneline -3"):
+            self.assertEqual(leaks(benign), [], benign)
+        parsed = {"reads": ["/w/base/AGENTS.md", "docs/a.md"], "writes": [], "searches": [],
+                  "shells": [], "skills": []}
+        audit = cd.audit_run(parsed, Path(repo), {"docs/a.md": {}}, {"docs/a.md"}, Path("/w"))
+        self.assertEqual(audit["leaks"], ["/w/base/AGENTS.md"])
+        self.assertEqual(audit["opened"], ["docs/a.md"])
+
+    def test_place_never_writes_through_a_link(self):
+        with tempfile.TemporaryDirectory() as tmp:
+            tmp = Path(tmp)
+            outside, root, src = tmp / "outside", tmp / "root", tmp / "probe.sh"
+            outside.mkdir()
+            root.mkdir()
+            (outside / "keep.sh").write_text("outside\n")
+            src.write_text("probe\n")
+            (root / "tests").symlink_to(outside)
+            (root / "run.sh").symlink_to(outside / "keep.sh")
+            self.assertIn("symbolic link tests", cd.place(src, root, "tests/keep.sh"))
+            self.assertIsNone(cd.place(src, root, "run.sh"))
+            self.assertFalse((root / "run.sh").is_symlink())
+            self.assertEqual((root / "run.sh").read_text(), "probe\n")
+            self.assertEqual((outside / "keep.sh").read_text(), "outside\n")
 
 
 class Rule(unittest.TestCase):
@@ -395,6 +429,20 @@ class Ablation(Fixture):
         code, _, err = call("prepare", str(self.work))
         self.assertEqual(code, 2)
         self.assertIn("unknown plan keys: runnr", err)
+
+    def test_prepare_refuses_paths_through_symlinks(self):
+        outside = self.tmp / "outside-skills"
+        shutil.move(str(self.repo / ".claude/skills"), str(outside))
+        (self.repo / ".claude/skills").symlink_to(outside)
+        git(self.repo, "add", "-A")
+        git(self.repo, "commit", "-qm", "link skills")
+        plan = json.loads((self.work / "plan.json").read_text())
+        plan["conditions"]["B"] = {"remove": [".claude/skills/helper"]}
+        (self.work / "plan.json").write_text(json.dumps(plan))
+        code, _, err = call("prepare", str(self.work))
+        self.assertEqual(code, 2)
+        self.assertIn("goes through the symbolic link .claude/skills", err)
+        self.assertTrue((outside / "helper/SKILL.md").is_file())
 
     def test_canary_answer_must_be_in_its_file(self):
         plan = json.loads((self.work / "plan.json").read_text())
