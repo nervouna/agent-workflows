@@ -4,7 +4,7 @@
 
 | 技能 | 用途 | 使用前提 |
 | --- | --- | --- |
-| [app-icon-design](app-icon-design/SKILL.md) | 探索、制作和集成应用图标 | 图片生成能力或现有素材；Apple 图标流程需要 macOS、Xcode / Icon Composer，自动操作还需要 GUI 能力，否则手动操作；GUI 操作的说明以 Codex 为例 |
+| [app-icon-design](app-icon-design/SKILL.md) | 探索、制作和集成应用图标，包括编写、渲染和接入 Icon Composer 文档（`.icon`） | 图片生成能力或现有素材；Apple 图标流程需要 macOS 和 Xcode 26 以上（`bin/icon-render` 用 Xcode 自带的 `ictool` 和 `actool`）；Icon Composer 应用和 GUI 自动操作是可选的 |
 | [apple-signing-workflow](apple-signing-workflow/SKILL.md) | 检查 Apple 构建、签名、描述文件及成品身份 | macOS、对应 Xcode 工具；实际签名需要用户自己的账号、证书和适用描述文件，团队从项目和用户要求确定 |
 | [keep-calm-and-yolo-on](keep-calm-and-yolo-on/SKILL.md) | 明确当前交付和停止条件，按范围选择轻量路径或复杂功能实施流程 | 复杂实施需实现与独立审查子代理、Git 和适用测试工具；目录骨架无需完整流程，安装技能不会新增子代理能力 |
 | [mcp-secrets-and-local-config](mcp-secrets-and-local-config/SKILL.md) | 安全配置 MCP、环境文件与本地凭据 | 目标服务及其凭据；使用 1Password 流程时另需 `op`，本技能不提供任何密钥；MCP 密钥文件的路径按 Codex（`~/.codex/secrets`）写 |

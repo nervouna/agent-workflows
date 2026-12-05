@@ -1,0 +1,41 @@
+#!/bin/bash
+# icon-render: render an Icon Composer document (.icon) in every iOS appearance with Xcode's ictool,
+# then check that actool compiles it. macOS only.
+# Usage: icon-render <doc.icon> <out-dir> [size]
+set -eu
+
+if [ $# -lt 2 ]; then
+  echo "usage: icon-render <doc.icon> <out-dir> [size]" >&2
+  exit 2
+fi
+DOC="$1"
+OUT="$2"
+SIZE="${3:-1024}"
+
+DEV="$(xcode-select -p)"
+ICTOOL="$(dirname "$DEV")/Applications/Icon Composer.app/Contents/Executables/ictool"
+if [ ! -x "$ICTOOL" ]; then
+  echo "icon-render: ictool not found at $ICTOOL (needs Xcode 26 or later)" >&2
+  exit 1
+fi
+
+mkdir -p "$OUT"
+for r in Default Dark ClearLight ClearDark TintedLight TintedDark; do
+  "$ICTOOL" "$DOC" --export-image --output-file "$OUT/$r.png" --platform iOS --rendition "$r" \
+    --width "$SIZE" --height "$SIZE" --scale 1 >/dev/null
+  echo "$OUT/$r.png"
+done
+
+# actool prints its warnings and errors into the plist it writes to stdout.
+TMP="$(mktemp -d "${TMPDIR:-/tmp}/icon-render.XXXXXX")"
+NAME="$(basename "$DOC" .icon)"
+REPORT="$(xcrun actool --compile "$TMP" --platform iphoneos --minimum-deployment-target 26.0 --app-icon "$NAME" \
+  --target-device iphone --output-partial-info-plist "$TMP/partial.plist" "$DOC" 2>&1 || true)"
+if printf '%s\n' "$REPORT" | grep -qiE "warning|error"; then
+  printf '%s\n' "$REPORT" >&2
+  echo "icon-render: actool reported problems (above)" >&2
+  rm -rf "$TMP"
+  exit 1
+fi
+rm -rf "$TMP"
+echo "actool: compiles cleanly"
