@@ -23,7 +23,7 @@ Then read `AGENTS.md` (or `CLAUDE.md`) in full, `.github/pull_request_template.m
 
 ## How to work
 
-1. Write the tests for the specified behaviour first and see them fail.
+1. Write the tests for the specified behaviour first and see them fail. If the issue has an Invariants section, write for each invariant a test that interleaves the actors it names, and make the code keep the invariant on every path that can reach it, not only the cases the issue lists.
 2. Make the smallest change that satisfies the spec.
 3. Run every acceptance command of the issue.
 4. Commit (Conventional Commits, English, no attribution or co-author lines), then push with `git push -u origin <N>-<slug>`.
@@ -41,6 +41,7 @@ Then read `AGENTS.md` (or `CLAUDE.md`) in full, `.github/pull_request_template.m
 
 - PR URL
 - Each acceptance item: pass or fail, and one line of evidence
+- If the issue has an Invariants section: for each invariant, where the code enforces it and which test covers it
 - <Questions specific to this task. Each must be answerable from what the implementer already did: the code, or the output of the acceptance commands.>
 - Deviations, and anything you were unsure about
 - Background tasks and processes you started, and that they are stopped

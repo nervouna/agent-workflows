@@ -209,11 +209,11 @@ class Sandbox:
         payload["_exit"] = result.returncode
         return payload
 
-    def pr(self, number, head, branch, base="main", body=""):
+    def pr(self, number, head, branch, base="main", body="", merged_at=None):
         state = self.state()
         state["prs"][str(number)] = {
-            "number": number, "state": "OPEN", "headRefOid": head, "headRefName": branch, "baseRefName": base,
-            "isCrossRepository": False, "body": body, "mergedAt": None, "mergeCommit": None,
+            "number": number, "state": "MERGED" if merged_at else "OPEN", "headRefOid": head, "headRefName": branch,
+            "baseRefName": base, "isCrossRepository": False, "body": body, "mergedAt": merged_at, "mergeCommit": None,
             "closingIssuesReferences": [],
         }
         self.set_state(state)
@@ -230,6 +230,28 @@ PR_BODY = (
     "| | | | | 2 | |\n"
     "\n## Notes\n\nKeep this.\n"
 )
+
+
+PR_BODY_7 = PR_BODY.replace(
+    "Defects found in acceptance |\n|---|---|---|---|---|---|\n| | | | | 2 | |\n",
+    "Defects found in acceptance | Orchestrator tokens |\n|---|---|---|---|---|---|---|\n| | | | | 2 | | |\n",
+)
+
+
+def claude_record(kind, timestamp, message, sidechain=False, **extra):
+    return dict({"type": kind, "uuid": f"u-{timestamp}-{kind}", "sessionId": "s-main", "isSidechain": sidechain,
+                 "timestamp": timestamp, "message": message}, **extra)
+
+
+def claude_turn(message_id, timestamp, model, usage_numbers, blocks, sidechain=False):
+    """One API response as Claude Code writes it: one record per content block, each repeating
+    the message id and usage."""
+    usage_numbers = dict(zip(("input_tokens", "cache_read_input_tokens", "cache_creation_input_tokens", "output_tokens"), usage_numbers))
+    return [
+        claude_record("assistant", timestamp, {"id": message_id, "role": "assistant", "model": model,
+                                               "content": [block], "usage": usage_numbers}, sidechain)
+        for block in blocks
+    ]
 
 
 class SandboxTest(unittest.TestCase):
@@ -273,7 +295,7 @@ class DeliveryRecordTest(SandboxTest):
         self.assertEqual(repaired["_exit"], 0, repaired)
         body = self.box.state()["prs"]["11"]["body"]
         self.assertTrue(body.startswith("## Summary\n\n## Delivery record\n"))
-        self.assertIn("|  |  | 0 |  |  |  |\n", body)
+        self.assertIn("|  |  | 0 |  |  |  |  |\n", body)
 
     def test_repair_rewrites_a_table_whose_line_breaks_were_lost(self):
         # The reported failure: the line break after a row's closing pipe is gone.
@@ -286,7 +308,7 @@ class DeliveryRecordTest(SandboxTest):
         body = self.box.state()["prs"]["13"]["body"]
         self.assertTrue(body.startswith(PR_BODY.split("## Delivery record")[0]))
         self.assertTrue(body.endswith("\n## Notes\n\nKeep this.\n"))
-        _, row = orch.fill_delivery_record(body, [None] * 6)
+        _, row = orch.fill_delivery_record(body, [None] * 7)
         self.assertEqual(row[:3], ["m", "", "1"])
 
     def test_usage_fills_model_tokens_and_implementation_time(self):
@@ -305,6 +327,42 @@ class DeliveryRecordTest(SandboxTest):
         self.assertEqual(result["row"]["Implementer model"], "prov/fast")
         self.assertEqual(result["row"]["Implementer tokens"], "1000 (1 tool calls)")
         self.assertIn("(10m 00s implementation)", result["row"]["Dispatch to merge"])
+
+
+    def test_seven_column_table_takes_the_orchestrator_cell_and_a_legacy_table_says_it_cannot(self):
+        self.box.pr(14, "d" * 40, "10-o", body=PR_BODY_7)
+        result = self.box.orch("delivery-record", "--pr", "14", "--rework", "0", "--orchestrator-tokens", "4200")
+        self.assertEqual(result["_exit"], 0, result)
+        self.assertEqual(result["row"]["Orchestrator tokens"], "4200")
+        self.assertNotIn("notWritten", result)
+        self.assertIn("|  |  | 0 |  | 2 |  | 4200 |\n", self.box.state()["prs"]["14"]["body"])
+
+        self.box.pr(15, "e" * 40, "11-l", body=PR_BODY)
+        legacy = self.box.orch("delivery-record", "--pr", "15", "--rework", "0", "--orchestrator-tokens", "4200")
+        self.assertEqual(legacy["_exit"], 0, legacy)
+        self.assertEqual(legacy["row"]["Rework rounds"], "0")
+        self.assertEqual(legacy["notWritten"]["columns"], ["Orchestrator tokens"])
+        self.assertIn("|  |  | 0 |  | 2 |  |\n", self.box.state()["prs"]["15"]["body"])
+
+    def test_orchestrator_usage_counts_only_from_the_dispatch_to_the_merge(self):
+        session = os.path.join(self.box.root, "orchestrator.jsonl")
+        records = (
+            claude_turn("m1", "2026-11-30T00:00:00Z", "claude-opus-x", (5, 1000, 100, 50), [{"type": "text"}])
+            + claude_turn("m2", "2026-11-30T01:00:00Z", "claude-opus-x", (5, 2000, 100, 60), [{"type": "thinking"}, {"type": "tool_use", "id": "t1"}])
+            + claude_turn("s1", "2026-11-30T01:10:00Z", "claude-sonnet-x", (1, 9999, 1, 1), [{"type": "tool_use", "id": "t9"}], sidechain=True)
+            + claude_turn("m3", "2026-11-30T03:00:00Z", "claude-opus-x", (5, 3000, 100, 70), [{"type": "text"}])
+        )
+        with open(session, "w") as handle:
+            handle.write("".join(json.dumps(r) + "\n" for r in records))
+        self.box.pr(16, "f" * 40, "12-u", body=PR_BODY_7, merged_at="2026-11-30T02:00:00Z")
+        result = self.box.orch("delivery-record", "--pr", "16", "--orchestrator-usage", session,
+                               "--dispatched-at", "2026-11-30T00:30:00Z")
+        self.assertEqual(result["_exit"], 0, result)
+        self.assertEqual(result["row"]["Orchestrator tokens"], "2165 (1 turns)")
+
+        refused = self.box.orch("delivery-record", "--pr", "16", "--orchestrator-usage", session)
+        self.assertEqual(refused["_exit"], 1)
+        self.assertIn("--dispatched-at", refused["error"])
 
 
 class ReviewTest(SandboxTest):
@@ -705,6 +763,114 @@ class CodexUsageTest(unittest.TestCase):
         both = usage.collect(usage.parse_args(["--codex-home", self.home, session, exec_output]))
         self.assertEqual(len(both["conversations"]), 1)
         self.assertEqual(both["aggregate"]["total_tokens"], 1050)
+
+
+class ClaudeCodeUsageTest(unittest.TestCase):
+    def setUp(self):
+        self.home = tempfile.mkdtemp(prefix="orch-claude-")
+        self.project = os.path.join(self.home, "projects", "-work-repo")
+
+    def tearDown(self):
+        shutil.rmtree(self.home, ignore_errors=True)
+
+    def write(self, path, records):
+        os.makedirs(os.path.dirname(path), exist_ok=True)
+        with open(path, "w") as handle:
+            handle.write("".join(json.dumps(r) + "\n" for r in records))
+
+    def summary(self, *argv):
+        return usage.collect(usage.parse_args(["--claude-config-dir", self.home, *argv]))
+
+    def test_subagent_by_agent_id_counts_each_response_once_and_every_turn(self):
+        agent = "a1b2c3d4e5f6a7b8c"
+        self.write(os.path.join(self.project, "s-main", "subagents", f"agent-{agent}.jsonl"), [
+            claude_record("user", "2026-11-30T00:00:00Z", {"role": "user", "content": "brief"}, True, agentId=agent),
+            *claude_turn("m1", "2026-11-30T00:00:05Z", "claude-sonnet-x", (2, 0, 60000, 80),
+                         [{"type": "thinking"}, {"type": "tool_use", "id": "t1"}], sidechain=True),
+            claude_record("user", "2026-11-30T00:00:06Z", {"role": "user", "content": []}, True),
+            *claude_turn("m2", "2026-11-30T00:00:09Z", "claude-sonnet-x", (2, 60000, 5000, 120),
+                         [{"type": "tool_use", "id": "t2"}, {"type": "text"}], sidechain=True),
+            claude_record("assistant", "2026-11-30T00:00:10Z", {"id": "x", "model": "<synthetic>", "content": [],
+                                                               "usage": {"input_tokens": 0, "output_tokens": 0}}, True),
+        ])
+        conversation = self.summary(agent)["conversations"][0]
+        self.assertEqual(conversation["models"], ["claude-sonnet-x"])
+        self.assertEqual((conversation["turns"], conversation["tool_calls"]), (2, 2))
+        self.assertEqual((conversation["cache_read_tokens"], conversation["cache_write_tokens"], conversation["output_tokens"]),
+                         (60000, 65000, 200))
+        self.assertEqual(conversation["total_tokens"], 4 + 60000 + 65000 + 200)
+        self.assertEqual(conversation["last_context_tokens"], 65002)
+        self.assertEqual(conversation["duration_seconds"], 10.0)
+        self.assertEqual(self.summary(f"agent-{agent}")["aggregate"]["total_tokens"], conversation["total_tokens"])
+
+    def test_session_by_id_leaves_subagent_records_to_the_subagent(self):
+        self.write(os.path.join(self.project, "s-main.jsonl"), [
+            *claude_turn("m1", "2026-11-30T00:00:00Z", "claude-opus-x", (1, 10, 0, 5), [{"type": "text"}]),
+            *claude_turn("s1", "2026-11-30T00:00:01Z", "claude-haiku-x", (1, 999, 0, 5), [{"type": "tool_use", "id": "t"}], sidechain=True),
+        ])
+        conversation = self.summary("s-main")["conversations"][0]
+        self.assertEqual((conversation["models"], conversation["total_tokens"], conversation["tool_calls"]), (["claude-opus-x"], 16, 0))
+
+    def test_missing_targets_name_the_claude_code_folder(self):
+        with self.assertRaises(FileNotFoundError) as caught:
+            self.summary("nope")
+        self.assertIn(os.path.join(self.home, "projects"), str(caught.exception))
+
+
+class UsageWindowTest(unittest.TestCase):
+    def setUp(self):
+        self.dir = tempfile.mkdtemp(prefix="orch-window-")
+
+    def tearDown(self):
+        shutil.rmtree(self.dir, ignore_errors=True)
+
+    def write(self, name, records):
+        path = os.path.join(self.dir, name)
+        with open(path, "w") as handle:
+            handle.write("".join(json.dumps(r) + "\n" for r in records))
+        return path
+
+    def collect(self, *argv):
+        return usage.collect(usage.parse_args(["--codex-home", self.dir, *argv]))
+
+    def test_pi_session_counts_only_turns_inside_the_window(self):
+        def turn(at, tokens):
+            return {"type": "message", "timestamp": at, "message": {"role": "assistant", "model": "m",
+                    "content": [{"type": "toolCall"}], "usage": {"input": tokens, "output": 1}}}
+        path = self.write("pi.jsonl", [
+            {"type": "session", "id": "p1", "cwd": self.dir, "timestamp": "2026-11-30T00:00:00Z"},
+            turn("2026-11-30T00:10:00Z", 100), turn("2026-11-30T00:20:00Z", 200), turn("2026-11-30T00:30:00Z", 400),
+        ])
+        windowed = self.collect("--since", "2026-11-30T00:15:00Z", "--until", "2026-11-30T00:25:00Z", path)
+        conversation = windowed["conversations"][0]
+        self.assertEqual((conversation["turns"], conversation["tool_calls"], conversation["total_tokens"]), (1, 1, 201))
+        self.assertEqual(windowed["window"], {"since": "2026-11-30T00:15:00Z", "until": "2026-11-30T00:25:00Z"})
+        self.assertEqual(self.collect(path)["aggregate"]["total_tokens"], 703)
+
+    def test_codex_rollout_window_subtracts_the_total_before_it(self):
+        def count(at, total_input, cached, output):
+            return {"timestamp": at, "type": "event_msg", "payload": {"type": "token_count", "info": {
+                "total_token_usage": {"input_tokens": total_input, "cached_input_tokens": cached, "output_tokens": output},
+                "last_token_usage": {"input_tokens": 10, "cached_input_tokens": 0, "output_tokens": 1}}}}
+        path = self.write("rollout.jsonl", [
+            {"timestamp": "2026-11-30T00:00:00Z", "type": "session_meta", "payload": {"id": "c1"}},
+            count("2026-11-30T00:10:00Z", 1000, 400, 50),
+            count("2026-11-30T00:20:00Z", 3000, 2000, 80),
+            count("2026-11-30T00:40:00Z", 9000, 7000, 99),
+        ])
+        conversation = self.collect("--since", "2026-11-30T00:15:00Z", "--until", "2026-11-30T00:30:00Z", path)["conversations"][0]
+        self.assertEqual((conversation["input_tokens"], conversation["cache_read_tokens"], conversation["output_tokens"]), (400, 1600, 30))
+        self.assertEqual(conversation["conversation_id"], "c1")
+
+    def test_a_window_that_cannot_apply_is_refused(self):
+        exec_output = self.write("exec.jsonl", [
+            {"type": "thread.started", "thread_id": "not-on-disk"},
+            {"type": "turn.completed", "usage": {"input_tokens": 3, "output_tokens": 1}},
+        ])
+        with self.assertRaises(usage.UsageError):
+            self.collect("--since", "2026-11-30T00:00:00Z", exec_output)
+        with self.assertRaises(usage.UsageError):
+            self.collect("--since", "2026-11-30T01:00:00Z", "--until", "2026-11-30T00:00:00Z", exec_output)
 
 
 if __name__ == "__main__":

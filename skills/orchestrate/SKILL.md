@@ -40,7 +40,7 @@ description: >-
 | CI and Codex status of the PR head | `orch.py gates --pr N` (add `--wait 900` to block until settled) |
 | Processes left in worker worktrees | `orch.py leftovers` |
 | Review comment, posted once per head | `orch.py review --pr N --sha SHA --verdict accepted --item … --result pass --evidence …` |
-| Delivery record row | `orch.py delivery-record --pr N --usage <sessions> --rework K --dispatched-at <ISO time> …` (`--repair` rewrites a missing or broken table) |
+| Delivery record row | `orch.py delivery-record --pr N --usage <sessions> --orchestrator-usage <own session> --rework K --dispatched-at <ISO time> …` (`--repair` rewrites a missing or broken table) |
 | Merge with an allowed method | `orch.py merge --pr N --sha SHA` |
 | Worktree and local branch after merge | `orch.py cleanup --branch <N>-<slug>` |
 | Milestone status | `orch.py milestone-status --milestone M --out /tmp/status.md`, fill it in, then `orch.py post --issue <tracking issue> --body-file /tmp/status.md --marker status-M` |
@@ -62,23 +62,30 @@ The orchestrator is the expensive part (44% of the cost in the first project: on
 - One orchestrator conversation per milestone. A new conversation starts from the tracking issue, open issues and PRs, and `AGENTS.md` / `CLAUDE.md`. At milestone end, post the status comment and tell the user to start a new conversation (your client reference says what happens to workers still running).
 - Keep big output out of this context: no full logs, full diffs or images except for a UI check; ask implementers for one line of evidence per item.
 - Do mechanical work directly (merging `main` into a PR branch, a doc fix). Dispatch only work that needs reading lots of code or making decisions.
+- Rework is paid here: every round passes through this context (the findings, the defect brief, the re-review, the gates). In the second project one milestone filled a 400K context and compacted it three times, and the four PRs whose invariants spanned processes or async events took 10 of its 12 rework rounds. Paying for a stronger implementer to avoid a round is usually the cheaper trade (Model tiering).
 
 ## Plan and spec
 
 - A feature that needs a product or design decision gets a design issue for the user first; the spec then references the agreed design by number instead of repeating it.
-- Every unit of work is an issue whose body is the spec ([templates/issue.md](templates/issue.md)): Goal, Context, Scope, Out of scope, Acceptance. Acceptance items are commands with expected results wherever possible. Size: one implementer, one sitting.
+- Every unit of work is an issue whose body is the spec ([templates/issue.md](templates/issue.md)): Goal, Context, Invariants when they apply, Scope, Out of scope, Acceptance. Acceptance items are commands with expected results wherever possible.
+- Size: one implementer, one sitting, one concern. Do not bundle unrelated requirements or a backlog of old review findings into one issue to save dispatches: rework on any part holds up the rest, and every review round covers all of it again.
+- Pick the implementer tier while writing the spec (Model tiering) and write for it. Named files and line ranges help a fast-tier implementer; a top-tier one finds them itself. At any tier, say what must hold, not only what to change: a spec that lists mechanisms and leaves out the invariant gets the mechanisms and misses the invariant.
+- **Invariants.** When a requirement must hold while other actors run (processes, threads, async completions, another frame or tab, an older build still installed), the spec states each invariant as one sentence that is either true or false, names the actors that can interleave, says which way each check fails when in doubt (closed, for anything that guards secrets or access), and lists hazards already known (an ordering the platform does not guarantee, a file that cannot be copied piecemeal). Acceptance then names one test per invariant that interleaves those actors.
 - One issue, one branch `<number>-<slug>`, one PR with `Closes #N`.
 
 ## Model tiering
 
-Pick implementer models by task tier rather than inheriting the orchestrator's top-tier model by default. Resolve each tier using your client reference, unless the project's `AGENTS.md` / `CLAUDE.md` pins specific model IDs.
+Pick implementer models by task tier rather than inheriting the orchestrator's top-tier model by default; Top is chosen per spec, never by default. Resolve each tier using your client reference, unless the project's `AGENTS.md` / `CLAUDE.md` pins specific model IDs.
 
 | Tier | Use for |
 |---|---|
-| **Fast (default)** | Well-specified work, single-subsystem features, tests, docs, moderate UI or desktop work. Always default here unless Strong tier is justified. Never use ultra-light/nano tiers that cannot reliably deliver PRs. |
-| **Strong** | Work that crosses several subsystems, drives a real desktop heavily, or has tricky concurrency or an ambiguous spec. |
+| **Fast (default)** | Well-specified work, single-subsystem features, tests, docs, moderate UI or desktop work. Always default here unless a higher tier is justified. Never use ultra-light/nano tiers that cannot reliably deliver PRs. |
+| **Strong** | Work that crosses several subsystems, drives a real desktop heavily, or has tricky concurrency or an ambiguous spec, when nothing listed under Top is at stake. |
+| **Top** | A spec with Invariants whose failure leaks secrets, fails open or loses data: security state shared between processes, async completions racing a lock or sign-out, migrations while an older build still runs. The orchestrator's model family. |
 | **Read-only second opinion** | High-risk PR review or codebase survey with read-only tools/sandbox. |
 | **Image / asset generation** | Visual assets generated from a brief via the client's native image tool or an image-generation skill. |
+
+Why Top: in the second project the strong tier delivered stateless security checks (input validation, caller verification, KDF bounds) without rework. On specs with invariants across processes and async events, each fix closed the reported case and opened the next (three rework rounds to reach the cross-process file lock the invariant implied from the start), and the orchestrator ended up designing fixes in review, in its largest context. The top tier costs more per token (twice the strong tier at Claude list prices); the rounds it avoids cost orchestrator context, which runs out first.
 
 ## Dispatch invariants
 
@@ -103,12 +110,14 @@ In order:
 7. Each deviation: accept with a reason, or send back. A deviation caused by a wrong spec is the orchestrator's error; say so.
 8. Post the review comment with `orch.py review` (the format of [templates/review.md](templates/review.md)): commit, one line of evidence per acceptance item, verdict.
 
-**Rework.** Write a precise defect brief: what failed, the command and its output, what is asked. If the implementer's context is still small, resume it; otherwise dispatch a fresh implementer on the PR branch, since a resumed large context is re-read on every turn. If rework keeps failing, ask the user before writing the code yourself.
+A hazard found in review that a later implementer could hit (an ordering the platform does not guarantee, a file that must be copied atomically) goes into the relevant `AGENTS.md` before the next dispatch: implementers start fresh and know only the spec and the docs.
+
+**Rework.** Write a precise defect brief: what failed, the command and its output, what is asked. When a finding breaks an invariant, name the invariant and ask for every path that can break it to be fixed and tested, not only the reported case. If the implementer's context is still small, resume it; otherwise dispatch a fresh implementer on the PR branch, since a resumed large context is re-read on every turn. When a fix draws a new finding against the same invariant, give the next round to the top tier instead of the same tier again. If rework keeps failing, ask the user before writing the code yourself.
 
 ## Merge
 
 - Merge only after an "accepted" review (and any required CI / automated review gates, `orch.py gates`), with `orch.py merge --pr N --sha <accepted head>`. It refuses any other head and moves PRs stacked on the branch to `main` before deleting it; add `--method` when the project's instructions name one.
-- Fill the delivery record with `orch.py delivery-record`: the actual resolved implementer model ID(s) (never tier aliases), total tokens and tool calls, rework rounds, dispatch-to-merge time (with implementation duration), defects found in review and in acceptance. `--usage` reads Pi, Codex and Antigravity sessions through `scripts/usage.py`; your client reference says where other numbers come from.
+- Fill the delivery record with `orch.py delivery-record`: the actual resolved implementer model ID(s) (never tier aliases), total tokens and tool calls, rework rounds, dispatch-to-merge time (with implementation duration), defects found in review and in acceptance, and the orchestrator's tokens over the same stretch. `--usage` reads Pi, Codex, Claude Code and Antigravity sessions through `scripts/usage.py`, and `--orchestrator-usage <own session>` with `--dispatched-at` counts the orchestrator's turns from dispatch to merge; your client reference says where to find each. PRs open at the same time share orchestrator turns, so their orchestrator cells overlap and do not add up to the session.
 - Clean up the implementer workspace only after its commits are pushed or merged (`orch.py cleanup` checks; see your client reference).
 
 ## Release
@@ -120,6 +129,6 @@ In order:
 
 ## Metrics
 
-Per PR in the delivery record; per milestone in the status comment: tokens (and optional API list-price equivalent) per PR by model, rework rate, escaped defects (found after merge), orchestrator share of tokens/cost (target below 30%).
+Per PR in the delivery record; per milestone in the status comment: tokens (and optional API list-price equivalent) per PR by model, rework rate, escaped defects (found after merge), orchestrator share of tokens/cost (target below 30%). Tokens are what a session used, cache reads included, as `usage.py` adds them up; a final context size, such as the number a subagent result reports, understates a long run many times over.
 
 Baseline from the first project (32 PRs, API list-price equivalents): fast-tier workers averaged about $0.15 per task with no visible quality gap on well-specified tasks; mid-tier about $6 per task; the hardest task with two rework rounds about $27. Total $122, orchestrator $54 (44%) of it; running the same worker tokens on the top-tier model would have made it $195.

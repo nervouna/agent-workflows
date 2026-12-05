@@ -406,7 +406,9 @@ export function resolveReactionSince({
 }
 
 const DELIVERY_HEADER = ["Implementer model", "Implementer tokens", "Rework rounds", "Dispatch to merge",
-	"Defects found in review", "Defects found in acceptance"];
+	"Defects found in review", "Defects found in acceptance", "Orchestrator tokens"];
+// Tables written before the orchestrator column existed still fill their six cells.
+const LEGACY_DELIVERY_COLUMNS = 6;
 
 function cells(line) {
 	return line.trim().replace(/^\||\|$/g, "").split(/(?<!\\)\|/).map((cell) => cell.trim());
@@ -418,11 +420,15 @@ export function fillDeliveryRecord(body, values) {
 	if (section < 0) return body;
 	for (let i = section + 1; i + 2 < lines.length; i++) {
 		if (/^#{1,2}\s/.test(lines[i])) break;
-		if (cells(lines[i]).join("\t") !== DELIVERY_HEADER.join("\t")) continue;
+		const header = cells(lines[i]).join("\t");
+		const known = [DELIVERY_HEADER, DELIVERY_HEADER.slice(0, LEGACY_DELIVERY_COLUMNS)].find(
+			(columns) => columns.join("\t") === header,
+		);
+		if (!known) continue;
 		const rule = cells(lines[i + 1]);
 		const row = lines[i + 2];
-		if (rule.length !== DELIVERY_HEADER.length || !rule.every((cell) => /^:?-{3,}:?$/.test(cell))) continue;
-		if (!row.trimStart().startsWith("|") || cells(row).length !== DELIVERY_HEADER.length) continue;
+		if (rule.length !== known.length || !rule.every((cell) => /^:?-{3,}:?$/.test(cell))) continue;
+		if (!row.trimStart().startsWith("|") || cells(row).length !== known.length) continue;
 		const updated = cells(row).map((cell, index) => {
 			if (cell || values[index] == null) return cell;
 			return String(values[index]).replace(/\|/g, "\\|").replace(/\s+/g, " ").trim();

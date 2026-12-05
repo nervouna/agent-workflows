@@ -17,10 +17,11 @@ When `invoke_subagent` exposes the standard tier enum (`inherit`, `flash_lite`, 
 |---|---|---|---|---|
 | Fast (default) | `self` | `flash` | `share` | Well-specified work, single-subsystem features, tests, docs, moderate desktop work (`flash_lite` is too small for PR delivery — never use it) |
 | Strong | `self` | `pro` (or `inherit`) | `share` | Cross-subsystem work, heavy desktop driving, tricky concurrency, or ambiguous specs. Use `inherit` when the parent session is already on the desired strong model (including partner models that `flash`/`pro` cannot select directly). |
+| Top | `self` | `inherit` | `share` | Specs with Invariants whose failure leaks secrets, fails open or loses data ([../SKILL.md](../SKILL.md), Model tiering). Keep the orchestrator on the strongest model available so `inherit` selects it; use `pro` only if that is the strongest. |
 | Read-only second opinion | `research` | `flash` or `pro` | `inherit` | High-risk PR review or codebase survey (sandboxed with no network access; pass local files or a saved diff, not `gh` commands) |
 | Image / asset generation | `image-generator` | `inherit` | `inherit` | Image or asset generation from a brief (saves files and replies with their paths) |
 
-If a future Antigravity release exposes explicit model IDs in `invoke_subagent`'s `Model` enum, map Fast and Strong tiers from the live enum according to [../SKILL.md](../SKILL.md) (or the project's `AGENTS.md`).
+If a future Antigravity release exposes explicit model IDs in `invoke_subagent`'s `Model` enum, map the Fast, Strong and Top tiers from the live enum according to [../SKILL.md](../SKILL.md) (or the project's `AGENTS.md`).
 
 ## Dispatch
 

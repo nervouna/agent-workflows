@@ -16,7 +16,8 @@ Do not hardcode dated model versions. Pair the model available in your Codex con
 | Tier | Model & reasoning guidance | Use for |
 |---|---|---|
 | Fast (default) | Lighter/mini coding model if enabled on the account, or the configured Codex model with `low`–`medium` reasoning effort | Well-specified work, single-subsystem features, tests, docs |
-| Strong | Flagship coding model (configured default or strong tier) with `high`–`xhigh` reasoning effort | Cross-subsystem work, heavy desktop/UI work, tricky concurrency, or ambiguous specs |
+| Strong | Flagship coding model (configured default or strong tier) with `high` reasoning effort | Cross-subsystem work, heavy desktop/UI work, tricky concurrency, or ambiguous specs |
+| Top | The strongest model the account offers with `xhigh` reasoning effort | Specs with Invariants whose failure leaks secrets, fails open or loses data (SKILL.md, Model tiering) |
 | Read-only second opinion | `codex review` or a read-only subagent (`spawn_agent`) | High-risk PR review or codebase survey |
 
 ## Worker permissions
@@ -57,5 +58,5 @@ Prefer explicit git worktree isolation for every implementer PR:
 
 - **Rework**: if the worker's prior context is still small, resume it with `codex exec resume <session-id>` inside the PR worktree, with the same permission flag (or `send_input` if using a native subagent). If its context is large, run a fresh `codex exec` in the existing PR worktree with the defect brief.
 - **PR gates**: `orch.py gates --pr N` reports CI and Codex review status for the head; `--wait 900` blocks until they settle.
-- **Metrics**: `orch.py delivery-record --pr N --usage <session-id> …` reads the worker's Codex session (model, tokens, tool calls, duration) through `scripts/usage.py`, which looks in `$CODEX_HOME/sessions` (default `~/.codex`) and also accepts the `--json` output file.
+- **Metrics**: `orch.py delivery-record --pr N --usage <session-id> …` reads the worker's Codex session (model, tokens, tool calls, duration) through `scripts/usage.py`, which looks in `$CODEX_HOME/sessions` (default `~/.codex`) and also accepts the `--json` output file. For the Orchestrator tokens cell add `--orchestrator-usage <your own session ID or rollout file> --dispatched-at <ISO time>`; a `--json` output file has no timestamps and cannot be counted over a stretch.
 - **Merge and cleanup**: `orch.py merge --pr N --sha <accepted head>`, then `orch.py cleanup --branch <N>-<slug>` (it refuses work that is neither pushed nor merged) and `rm -f /tmp/brief-<N>.md /tmp/report-<N>.md /tmp/codex-<N>.jsonl`.

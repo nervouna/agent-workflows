@@ -15,6 +15,7 @@ Claude Code's `Agent` tool accepts stable family aliases rather than dated snaps
 |---|---|---|
 | Fast (default) | `haiku` | Well-specified work, single-subsystem features, tests, docs, moderate desktop work |
 | Strong | `sonnet` | Cross-subsystem work, heavy live desktop driving, tricky concurrency, or ambiguous specs |
+| Top | `opus` | Specs with Invariants whose failure leaks secrets, fails open or loses data (SKILL.md, Model tiering) |
 | External workers | Via a worker-dispatch skill such as `delegate`, if installed | Image generation or a cross-family read-only second opinion on a high-risk PR |
 
 The orchestrator session typically runs on `opus`.
@@ -30,5 +31,5 @@ The orchestrator session typically runs on `opus`.
 ## Rework, merge, and metrics
 
 - **Rework**: resume with `SendMessage` to the subagent's agent ID if its context is still small; otherwise dispatch a fresh `Agent` with the defect brief and the PR branch.
-- **Metrics**: take the implementer's resolved model, total tokens, and tool calls from the usage the `Agent` result reports, add them up across rework rounds, and pass them to `orch.py delivery-record --model … --tokens … --tool-calls …`. `scripts/usage.py` does not read Claude Code transcripts.
+- **Metrics**: the token count in the `Agent` result is the subagent's final context, not what it used (a two-call run reported 71k; its transcript adds up to 138k). Pass each subagent's `agentId` from the `Agent` result instead: `orch.py delivery-record --usage <agentId> [<agentId> …]`, one per dispatch (a subagent resumed with `SendMessage` keeps its ID and transcript). `scripts/usage.py` reads `projects/<project>/<session>/subagents/agent-<agentId>.jsonl` under `$CLAUDE_CONFIG_DIR` (default `~/.claude`). For the Orchestrator tokens cell add `--orchestrator-usage "$CLAUDE_CODE_SESSION_ID" --dispatched-at <ISO time>`; where that variable is not set, your session is the newest `.jsonl` directly in the same project folder.
 - **Merge and cleanup**: `orch.py merge --pr N --sha <accepted head>`. Claude Code manages worktrees created by `isolation: "worktree"`; check for stray processes with `orch.py leftovers --path <worktree>` and delete a leftover local branch with `orch.py cleanup --branch <N>-<slug>`.

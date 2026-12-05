@@ -140,6 +140,15 @@ test("delivery metrics fill only empty cells, preserving manual entries and the 
 	assert.equal(fillDeliveryRecord(body, values), `${prefix}| model\\|variant | 1820 (14 tool calls) | 0 | 60s (45s implementation) | 2 | none |${suffix}`);
 });
 
+test("a seven-column table gets the orchestrator cell, a six-column table keeps its six", () => {
+	const header7 = `${deliveryHeader.slice(0, -1)}| Orchestrator tokens |`;
+	const body7 = ["## Delivery record", "", header7, `${deliveryRule}---|`, "| | | | | | | |", ""].join("\n");
+	const values = ["m", "10", 0, null, null, null, "900 (3 turns)"];
+	assert.equal(fillDeliveryRecord(body7, values).split("\n")[4], "| m | 10 | 0 |  |  |  | 900 (3 turns) |");
+	const body6 = ["## Delivery record", "", deliveryHeader, deliveryRule, "| | | | | | |", ""].join("\n");
+	assert.equal(fillDeliveryRecord(body6, values).split("\n")[4], "| m | 10 | 0 |  |  |  |");
+});
+
 test("a table outside the Delivery record section is left unchanged", () => {
 	const body = `## Delivery record\n\n## Other data\n${deliveryHeader}\n${deliveryRule}\n| | | | | | |`;
 	assert.equal(fillDeliveryRecord(body, ["model", 123, 0]), body);
@@ -694,6 +703,9 @@ test("the JS rules and their copies in scripts/orch.py agree", async () => {
 		[record("| a | | | | | |"), ["b", "2", 2, "1h", "1", "1"]],
 		[`## Delivery record\n\n## Other\n${header}\n${rule}\n| | | | | | |`, ["m", "1", 0, null, null, null]],
 		[record("|  |  |  |  |  |  |").replace(`${rule}\n`, rule), ["m", "1", 0, null, null, null]],
+		[record("| | | | | | |"), ["m", "1", 0, null, null, null, "77 (2 turns)"]],
+		[record("| | | | | | | |").replace(header, `${header} Orchestrator tokens |`).replace(rule, `${rule}---|`),
+			["m", "1", 0, null, null, null, "77 (2 turns)"]],
 	];
 	const bot = { login: "chatgpt-codex-connector[bot]" };
 	const state = (sha, status, flags = {}, user = bot, key = "code_review") =>
