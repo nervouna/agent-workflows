@@ -41,8 +41,8 @@ description: >-
 | Processes left in worker worktrees | `orch.py leftovers` |
 | Review comment, posted once per head | `orch.py review --pr N --sha SHA --verdict accepted --item … --result pass --evidence …` |
 | Delivery record row | `orch.py delivery-record --pr N --usage <sessions> --orchestrator-usage <own session> --rework K --dispatched-at <ISO time> …` (`--repair` rewrites a missing or broken table) |
-| Merge with an allowed method | `orch.py merge --pr N --sha SHA` |
-| Worktree and local branch after merge | `orch.py cleanup --branch <N>-<slug>` |
+| Merge with an allowed method, then clean up the head branch locally | `orch.py merge --pr N --sha SHA` (`--no-cleanup` skips the cleanup) |
+| Worktree and local branch of any other pushed or merged branch | `orch.py cleanup --branch <N>-<slug>` |
 | Milestone status | `orch.py milestone-status --milestone M --out /tmp/status.md`, fill it in, then `orch.py post --issue <tracking issue> --body-file /tmp/status.md --marker status-M` |
 
 - Never write a table, a review comment or a delivery record by hand when a command above produces it.
@@ -117,9 +117,10 @@ A hazard found in review that a later implementer could hit (an ordering the pla
 
 ## Merge
 
-- Merge only after an "accepted" review (and any required CI / automated review gates, `orch.py gates`), with `orch.py merge --pr N --sha <accepted head>`. It refuses any other head and moves PRs stacked on the branch to `main` before deleting it; add `--method` when the project's instructions name one.
+- Merge only after an "accepted" review (and any required CI / automated review gates, `orch.py gates`), with `orch.py merge --pr N --sha <accepted head>`. It refuses any other head and moves PRs stacked on the branch to `main` before deleting it; add `--method` when the project's instructions name one. Once merged it runs `orch.py cleanup` for the head branch and reports the outcome under `cleanup`, never failing the merge over it: a worktree whose lock a running process holds (Claude Code's `isolation: "worktree"`) stays with its branch and loses only the build output git ignores (`target/`, `build/`, `.build/`, `DerivedData/`, `node_modules/`, `.gradle/`); a stale lock is released and the worktree removed.
 - Fill the delivery record with `orch.py delivery-record`: the actual resolved implementer model ID(s) (never tier aliases), total tokens and tool calls, rework rounds, dispatch-to-merge time (with implementation duration), defects found in review and in acceptance, and the orchestrator's tokens over the same stretch. `--usage` reads Pi, Codex, Claude Code and Antigravity sessions through `scripts/usage.py`, and `--orchestrator-usage <own session>` with `--dispatched-at` counts the orchestrator's turns from dispatch to merge; your client reference says where to find each. PRs open at the same time share orchestrator turns, so their orchestrator cells overlap and do not add up to the session.
-- Clean up the implementer workspace only after its commits are pushed or merged (`orch.py cleanup` checks; see your client reference).
+- Clean up an implementer workspace only after its commits are pushed or merged (`orch.py merge`, `finalize_pr` and `orch.py cleanup` check; see your client reference).
+- A project with more to clean up declares its own command in `.orchestrate.json` at the root of its main checkout, `{"postMergeCleanup": ["./scripts/cleanup.sh"]}`; `orch.py merge` and `finalize_pr` run it there after their own cleanup, without a shell, with `ORCH_PR`, `ORCH_BRANCH` and `ORCH_SHA` set, and only while that checkout is on the default branch, so review a PR that changes the file as code.
 
 ## Release
 

@@ -1,3 +1,4 @@
+import { existsSync, readFileSync } from "node:fs";
 import * as path from "node:path";
 import { fileURLToPath } from "node:url";
 import type { ExtensionAPI } from "@earendil-works/pi-coding-agent";
@@ -20,6 +21,8 @@ import {
 	hasMarkedComment,
 	MERGE_METHODS,
 	parseAllowedMergeMethods,
+	parseProjectCleanup,
+	PROJECT_CONFIG,
 	resolveExpectedHeadSha,
 	resolveUsageScriptPath,
 	reviewMarker,
@@ -122,6 +125,12 @@ const FinalizeParams = Type.Object({
 	),
 	deleteBranch: Type.Optional(Type.Boolean({ default: true })),
 	pullMain: Type.Optional(Type.Boolean({ default: true })),
+	cleanup: Type.Optional(
+		Type.Boolean({
+			default: true,
+			description: `false leaves the local worktree and branch, and skips the postMergeCleanup command in ${PROJECT_CONFIG}.`,
+		}),
+	),
 });
 
 function result<T>(text: string, details: T) {
@@ -231,7 +240,7 @@ export function registerPrDelivery(
 		name: "finalize_pr",
 		label: "Finalize PR",
 		description:
-			"After accepting a PR, record worker usage, post the review once, merge with the repository's allowed method, fast-forward local main, and clean up safely.",
+			"After accepting a PR, record worker usage, post the review once, merge with the repository's allowed method, fast-forward local main, clean up safely, and run the project's postMergeCleanup command if it declares one.",
 		promptGuidelines: [
 			"Use finalize_pr only after independent acceptance and all required PR gates pass; pass expectedHeadSha unless watch_pr reported that every gate passed on the current head.",
 		],
@@ -344,7 +353,8 @@ export function registerPrDelivery(
 						notes.push(`Local main update failed: ${String(error)}`);
 					}
 				}
-				if (!pr.isCrossRepository && !isProtectedBranch(pr.headRefName)) {
+				const cleanup = params.cleanup ?? true;
+				if (cleanup && !pr.isCrossRepository && !isProtectedBranch(pr.headRefName)) {
 					try {
 						if (await safeBranchTip(commands, pr.headRefName, targetHeadSha)) {
 							if (target) {
@@ -358,6 +368,29 @@ export function registerPrDelivery(
 						}
 					} catch (error) {
 						notes.push(`Local cleanup incomplete: ${String(error)}`);
+					}
+				}
+				if (cleanup) {
+					// The project's own cleanup, declared in its main checkout, as orch.py merge runs it.
+					try {
+						const main = worktrees.find((entry) => entry.isMain);
+						const config = main ? path.join(main.path, PROJECT_CONFIG) : undefined;
+						const declared = config !== undefined && existsSync(config);
+						// On a PR branch the declaration is unreviewed; finalize_pr updates and reads main only.
+						if (declared && main?.branch !== "main") {
+							notes.push(`Project post-merge cleanup skipped: the main checkout is on ${main?.branch ?? "a detached HEAD"}, not main.`);
+						}
+						const command = declared && main?.branch === "main" ? parseProjectCleanup(readFileSync(config, "utf8")) : undefined;
+						if (main && command) {
+							const env = { ...process.env, ORCH_PR: String(pr.number), ORCH_BRANCH: pr.headRefName, ORCH_SHA: targetHeadSha };
+							const outcome = await commands.run(command[0], command.slice(1), { cwd: main.path, env, timeout: LONG_TIMEOUT_MS });
+							const output = [outcome.stdout, outcome.stderr].map((text) => text.trim()).filter(Boolean).join("\n").slice(-1500);
+							notes.push(outcome.code === 0 && !outcome.killed
+								? `Ran the project's post-merge cleanup: ${command.join(" ")}.`
+								: `The project's post-merge cleanup ${command.join(" ")} failed (${outcome.killed ? "stopped" : `exit ${outcome.code}`}): ${output}`);
+						}
+					} catch (error) {
+						notes.push(`Project post-merge cleanup not run: ${error instanceof Error ? error.message : String(error)}`);
 					}
 				}
 				return result([`PR #${pr.number} merged.`, ...notes].join("\n"), { prNumber: pr.number, merged: true, notes });

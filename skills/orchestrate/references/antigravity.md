@@ -38,4 +38,4 @@ If a future Antigravity release exposes explicit model IDs in `invoke_subagent`'
 - **Rework**:
   - Small `last_context_tokens`: `send_message(Recipient="<conversationId>", Message="<defect brief>")`.
   - Large context: dispatch a fresh `invoke_subagent` on the PR branch; once the superseded subagent's commits are confirmed on `origin`, run `manage_subagents(Action="kill", ConversationIds=["<oldConversationId>"])` to delete its `share`/`branch` workspace (`transcript.jsonl` is preserved).
-- **Merge and cleanup**: `orch.py merge --pr N --sha <accepted head>`; then, never before commits are pushed or merged, `manage_subagents(Action="kill", ConversationIds=[...])`.
+- **Merge and cleanup**: `orch.py merge --pr N --sha <accepted head>` (it also removes a local git worktree and branch of the head once merged); then, never before commits are pushed or merged, `manage_subagents(Action="kill", ConversationIds=[...])`.

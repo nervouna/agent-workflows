@@ -203,9 +203,9 @@ class Sandbox:
         with open(path) as handle:
             return [json.loads(line) for line in handle if line.strip()]
 
-    def orch(self, *args, cwd=None):
+    def orch(self, *args, cwd=None, env=None):
         result = subprocess.run([sys.executable, ORCH, "-C", cwd or self.repo] + list(args),
-                                cwd=cwd or self.repo, env=self.env, capture_output=True, text=True, timeout=120)
+                                cwd=cwd or self.repo, env=env or self.env, capture_output=True, text=True, timeout=120)
         payload = json.loads(result.stdout) if result.stdout.strip() else {}
         payload["_exit"] = result.returncode
         return payload
@@ -580,6 +580,188 @@ class MergeAndCleanupTest(SandboxTest):
     def test_cleanup_refuses_the_main_checkout(self):
         result = self.box.orch("cleanup", "--worktree", self.box.repo)
         self.assertEqual(result["_exit"], 1)
+
+
+def utc_start(pid):
+    """A process's start time as Claude Code writes it into a worktree lock."""
+    return sh(HERE, "env", "LC_ALL=C", "TZ=UTC", "ps", "-o", "lstart=", "-p", str(pid))
+
+
+def claude_lock(pid, start):
+    return f"claude agent agent-a1b2c3 (pid {pid} start {start})"
+
+
+class MergeTimeCleanupTest(SandboxTest):
+    def worker(self, branch, pushed=True, unignored=False):
+        """A pushed worker branch in its own worktree, with build output git ignores and, if asked,
+        untracked files it does not ignore (which keep git from removing the worktree)."""
+        worktree = os.path.join(self.box.root, "repo-worktrees", branch)
+        sh(self.box.repo, "git", "worktree", "add", "-q", "-b", branch, worktree, "origin/main")
+        self.box.write(".gitignore", "target/\nbuild/\n.build/\n!keep/build/\n", cwd=worktree)
+        self.box.write(f"{branch}.txt", branch + "\n", cwd=worktree)
+        os.makedirs(os.path.join(worktree, ".build"))
+        self.box.write(".build/tracked.txt", "tracked\n", cwd=worktree)
+        sh(worktree, "git", "add", "-A")
+        sh(worktree, "git", "add", "-f", ".build/tracked.txt")
+        sh(worktree, "git", "commit", "-qm", branch)
+        head = sh(worktree, "git", "rev-parse", "HEAD")
+        if pushed:
+            sh(worktree, "git", "push", "-q", "origin", branch)
+        for name, size in (("target/debug/app", 200_000), ("build/obj/x.o", 50_000), (".build/cache.bin", 10_000)):
+            os.makedirs(os.path.dirname(os.path.join(worktree, name)), exist_ok=True)
+            self.box.write(name, "x" * size, cwd=worktree)
+        if not unignored:
+            return worktree, head
+        os.makedirs(os.path.join(worktree, "keep", "build"))
+        self.box.write("keep/build/notes.txt", "not ignored\n", cwd=worktree)
+        outside = os.path.join(self.box.root, "outside")
+        os.makedirs(outside, exist_ok=True)
+        self.box.write("keep.txt", "outside\n", cwd=outside)
+        os.makedirs(os.path.join(worktree, "linked"))
+        os.symlink(outside, os.path.join(worktree, "linked", "target"))
+        return worktree, head
+
+    def declare(self, *command):
+        self.box.write(".orchestrate.json", json.dumps({"postMergeCleanup": list(command)}))
+
+    def hook_writes(self, marker):
+        code = ("import json, os, sys; json.dump(dict({k: os.environ[k] for k in ('ORCH_PR', 'ORCH_BRANCH', 'ORCH_SHA')},"
+                " cwd=os.getcwd()), open(sys.argv[1], 'w'))")
+        self.declare(sys.executable, "-c", code, marker)
+
+    def has_branch(self, branch):
+        return subprocess.run(["git", "show-ref", "--verify", "--quiet", f"refs/heads/{branch}"], cwd=self.box.repo).returncode == 0
+
+    def test_merge_removes_the_head_worktree_and_branch_then_runs_the_project_command(self):
+        worktree, head = self.worker("50-done")
+        self.box.pr(50, head, "50-done")
+        marker = os.path.join(self.box.root, "hook.json")
+        self.hook_writes(marker)
+        merged = self.box.orch("merge", "--pr", "50", "--sha", head)
+        self.assertEqual(merged["_exit"], 0, merged)
+        local = merged["cleanup"]["worktree"]
+        self.assertEqual((local["ok"], local["worktreeRemoved"], local["branchDeleted"]), (True, worktree, True))
+        self.assertFalse(os.path.exists(worktree))
+        self.assertFalse(self.has_branch("50-done"))
+        project = merged["cleanup"]["project"]
+        self.assertEqual((project["ok"], project["exitCode"], project["cwd"]), (True, 0, self.box.repo))
+        with open(marker) as handle:
+            self.assertEqual(json.load(handle), {"ORCH_PR": "50", "ORCH_BRANCH": "50-done", "ORCH_SHA": head,
+                                                 "cwd": self.box.repo})
+
+    def test_a_failed_cleanup_leaves_the_merge_reported_as_merged(self):
+        worktree, head = self.worker("51-dirty")
+        self.box.write("51-dirty.txt", "uncommitted\n", cwd=worktree)
+        self.box.pr(51, head, "51-dirty")
+        self.declare(sys.executable, "-c", "import sys; print('cleanup broke'); sys.exit(3)")
+        merged = self.box.orch("merge", "--pr", "51", "--sha", head)
+        self.assertEqual(merged["_exit"], 0, merged)
+        self.assertTrue(merged["ok"] and merged["merged"] and merged["remoteBranchDeleted"])
+        self.assertFalse(merged["cleanup"]["worktree"]["ok"])
+        self.assertIn("modified or untracked", merged["cleanup"]["worktree"]["error"])
+        self.assertTrue(os.path.isfile(os.path.join(worktree, "51-dirty.txt")))
+        project = merged["cleanup"]["project"]
+        self.assertEqual((project["ok"], project["exitCode"], project["output"]), (False, 3, "cleanup broke"))
+
+        self.box.write(".orchestrate.json", '{"postMergeCleanup": "./not-a-list.sh"}')
+        again = self.box.orch("merge", "--pr", "51", "--sha", head)
+        self.assertEqual(again["_exit"], 0, again)
+        self.assertTrue(again["alreadyMerged"])
+        self.assertIn("must be a list of arguments", again["cleanup"]["project"]["error"])
+
+    def test_a_live_locked_worktree_stays_and_loses_only_its_ignored_build_output(self):
+        worktree, head = self.worker("52-locked", unignored=True)
+        sh(self.box.repo, "git", "worktree", "lock", "--reason", claude_lock(os.getpid(), utc_start(os.getpid())), worktree)
+        self.box.pr(52, head, "52-locked")
+        # Claude Code writes the lock's start in UTC; the merge must not read it as local time.
+        merged = self.box.orch("merge", "--pr", "52", "--sha", head, env=dict(self.box.env, TZ="Asia/Shanghai"))
+        self.assertEqual(merged["_exit"], 0, merged)
+        local = merged["cleanup"]["worktree"]
+        self.assertTrue(local["lock"]["live"], local)
+        self.assertEqual((local["worktreeKept"], local["worktreeRemoved"], local["branchDeleted"]), (worktree, None, False))
+        pruned = local["buildOutput"]
+        self.assertEqual(sorted(p["path"] for p in pruned["paths"]),
+                         [os.path.join(worktree, "build"), os.path.join(worktree, "target")])
+        self.assertGreaterEqual(pruned["bytes"], 250_000)
+        self.assertFalse(os.path.exists(os.path.join(worktree, "target")))
+        self.assertFalse(os.path.exists(os.path.join(worktree, "build")))
+        for kept in (".build/tracked.txt", ".build/cache.bin", "keep/build/notes.txt", "52-locked.txt", "linked/target/keep.txt"):
+            self.assertTrue(os.path.exists(os.path.join(worktree, kept)), kept)
+        self.assertTrue(os.path.islink(os.path.join(worktree, "linked", "target")))
+        self.assertTrue(self.has_branch("52-locked"))
+        self.assertIn("locked claude agent", sh(self.box.repo, "git", "worktree", "list", "--porcelain"))
+
+    def test_a_stale_lock_is_released_and_the_worktree_removed(self):
+        gone = subprocess.Popen([sys.executable, "-c", "pass"])
+        gone.wait()
+        worktree, head = self.worker("53-dead-owner")
+        sh(self.box.repo, "git", "worktree", "lock", "--reason", claude_lock(gone.pid, utc_start(os.getpid())), worktree)
+        self.box.pr(53, head, "53-dead-owner")
+        merged = self.box.orch("merge", "--pr", "53", "--sha", head)
+        local = merged["cleanup"]["worktree"]
+        self.assertFalse(local["lock"]["live"], local)
+        self.assertEqual((local["worktreeRemoved"], local["branchDeleted"]), (worktree, True))
+        self.assertFalse(os.path.exists(worktree))
+
+        # A running pid that started after the lock was written is another process.
+        reused, _ = self.worker("53-reused-pid")
+        sh(self.box.repo, "git", "worktree", "lock", "--reason", claude_lock(os.getpid(), "Mon Jan  5 10:00:00 2026"), reused)
+        cleaned = self.box.orch("cleanup", "--branch", "53-reused-pid")
+        self.assertEqual(cleaned["_exit"], 0, cleaned)
+        self.assertIn("another process", cleaned["lock"]["why"])
+        self.assertEqual(cleaned["worktreeRemoved"], reused)
+        self.assertFalse(os.path.exists(reused))
+
+    def test_an_unpushed_branch_is_left_alone_even_under_a_live_lock(self):
+        worktree, head = self.worker("54-more")
+        self.box.write("later.txt", "not pushed\n", cwd=worktree)
+        later = self.box.commit("after the PR head", cwd=worktree)
+        sh(self.box.repo, "git", "worktree", "lock", "--reason", claude_lock(os.getpid(), utc_start(os.getpid())), worktree)
+        self.box.pr(54, head, "54-more")
+        merged = self.box.orch("merge", "--pr", "54", "--sha", head)
+        self.assertEqual(merged["_exit"], 0, merged)
+        self.assertIn("on no remote and in no merged PR", merged["cleanup"]["worktree"]["skipped"])
+        self.assertEqual(sh(worktree, "git", "rev-parse", "HEAD"), later)
+        self.assertTrue(os.path.isfile(os.path.join(worktree, "target", "debug", "app")))
+
+    def test_the_project_command_runs_only_from_the_default_branch(self):
+        _, head = self.worker("57-review")
+        self.box.pr(57, head, "57-review")
+        marker = os.path.join(self.box.root, "hook.json")
+        self.hook_writes(marker)
+        sh(self.box.repo, "git", "switch", "-q", "-c", "checking-a-pr")
+        merged = self.box.orch("merge", "--pr", "57", "--sha", head, "--no-pull")
+        self.assertEqual(merged["_exit"], 0, merged)
+        self.assertIn("on checking-a-pr, not main", merged["cleanup"]["project"]["skipped"])
+        self.assertFalse(os.path.exists(marker))
+
+    def test_no_cleanup_and_dry_run_touch_nothing(self):
+        worktree, head = self.worker("55-keep")
+        self.box.pr(55, head, "55-keep")
+        marker = os.path.join(self.box.root, "hook.json")
+        self.hook_writes(marker)
+        planned = self.box.orch("merge", "--pr", "55", "--sha", head, "--dry-run")
+        self.assertEqual(planned["_exit"], 0, planned)
+        self.assertTrue(planned["cleanup"]["worktree"]["dryRun"])
+        self.assertTrue(planned["cleanup"]["project"]["dryRun"])
+        skipped = self.box.orch("merge", "--pr", "55", "--sha", head, "--no-cleanup")
+        self.assertEqual(skipped["_exit"], 0, skipped)
+        self.assertTrue(skipped["merged"])
+        self.assertEqual(skipped["cleanup"], {"skipped": "--no-cleanup"})
+        self.assertTrue(os.path.isfile(os.path.join(worktree, "target", "debug", "app")))
+        self.assertTrue(self.has_branch("55-keep"))
+        self.assertFalse(os.path.exists(marker))
+
+        _, fork_head = self.worker("56-fork")
+        self.box.pr(56, fork_head, "56-fork")
+        state = self.box.state()
+        state["prs"]["56"]["isCrossRepository"] = True
+        self.box.set_state(state)
+        os.remove(os.path.join(self.box.repo, ".orchestrate.json"))
+        fork = self.box.orch("merge", "--pr", "56", "--sha", fork_head)
+        self.assertIn("in a fork", fork["cleanup"]["worktree"]["skipped"])
+        self.assertIsNone(fork["cleanup"]["project"])
+        self.assertTrue(self.has_branch("56-fork"))
 
 
 class WorktreeAndSyncTest(SandboxTest):

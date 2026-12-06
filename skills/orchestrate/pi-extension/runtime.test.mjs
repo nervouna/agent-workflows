@@ -320,6 +320,11 @@ test("PR tools: gate outcomes, merge refusal before writes, one review per head,
 		const writes = (calls) => calls.filter((call) => call[0] === "pr" && ["comment", "edit", "merge"].includes(call[1]));
 		assert.deepEqual(writes(shim.calls()), []);
 
+		// The project's declared post-merge cleanup runs in the main checkout, only after a confirmed merge.
+		const marker = path.join(root, "post-merge.json");
+		const hook = "require('fs').writeFileSync(process.argv[1], JSON.stringify({ pr: process.env.ORCH_PR, branch: process.env.ORCH_BRANCH, cwd: process.cwd() }))";
+		fs.writeFileSync(path.join(repo, ".orchestrate.json"), JSON.stringify({ postMergeCleanup: [process.execPath, "-e", hook, marker] }));
+
 		// A failed merge posts the review once; the retry does not repeat it and merges with the allowed method.
 		const review = "## Orchestrator review: accepted";
 		await assert.rejects(
@@ -327,6 +332,7 @@ test("PR tools: gate outcomes, merge refusal before writes, one review per head,
 			/Merge not confirmed/,
 		);
 		assert.equal(shim.read().stacked[0].baseRefName, "10-pr", "a failed merge must not move stacked PRs");
+		assert.equal(fs.existsSync(marker), false, "no project cleanup before the merge is confirmed");
 		const done = await pi.tools.finalize_pr.execute("f2", { prNumber: 10, expectedHeadSha: head, reviewBody: review }, undefined, undefined, ctx);
 		const state = shim.read();
 		assert.ok(state.stacked.every((stacked) => stacked.baseRefName === "main"), "every stacked PR moves, beyond the first 30");
@@ -335,6 +341,8 @@ test("PR tools: gate outcomes, merge refusal before writes, one review per head,
 		assert.equal(state.mergedWith, "--merge");
 		assert.match(done.content[0].text, /already posted; not posted again/);
 		assert.equal(fs.existsSync(prWorktree), false);
+		assert.match(done.content[0].text, /Ran the project's post-merge cleanup/);
+		assert.deepEqual(JSON.parse(fs.readFileSync(marker, "utf8")), { pr: "10", branch: "10-pr", cwd: repo });
 
 		// Passing checks pass the gates, so finalize_pr may default to that head.
 		shim.update({ checks: [{ bucket: "pass", name: "test", link: "" }], pr: { ...state.pr, state: "OPEN", number: 11, headRefName: "11-next" } });
