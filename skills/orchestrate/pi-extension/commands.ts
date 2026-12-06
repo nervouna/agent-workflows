@@ -14,6 +14,7 @@ export interface CommandResult {
 
 export interface CommandOptions {
 	cwd?: string;
+	env?: NodeJS.ProcessEnv;
 	timeout?: number;
 	maxBuffer?: number;
 }

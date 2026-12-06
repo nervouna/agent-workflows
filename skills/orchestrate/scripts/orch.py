@@ -7,12 +7,14 @@ prints one JSON object. Needs Python 3.9+, git and an authenticated gh; standard
 """
 
 import argparse
+import calendar
 import datetime
 import json
 import os
 import re
 import shutil
 import signal
+import stat
 import subprocess
 import sys
 import tempfile
@@ -52,6 +54,18 @@ DELIVERY_HEADER = [
 # Tables written before the orchestrator column existed still fill their six cells.
 LEGACY_DELIVERY_COLUMNS = 6
 VERDICTS = ("accepted", "changes-requested", "on-hold")
+# Regenerable build output that cleanup deletes from a merged worktree it has to keep because a
+# running process holds its lock, and only where git ignores the directory and tracks nothing in it.
+BUILD_OUTPUT_DIRS = ("target", "build", ".build", "DerivedData", "node_modules", ".gradle")
+# A lock that names its owner, as Claude Code writes for Agent worktrees:
+# "claude agent agent-<id> (pid 78731 start Sat Dec  5 21:44:28 2026)", the start in UTC.
+LOCK_OWNER = re.compile(r"\(pid (\d+) start ([^)]+)\)")
+LOCK_START_FORMAT = "%a %b %d %H:%M:%S %Y"
+# A pid whose process started further than this from the time in its lock is another process.
+LOCK_START_TOLERANCE = 60
+# Checked in at the root of the main checkout; declares the project's own post-merge cleanup:
+# {"postMergeCleanup": ["./scripts/cleanup-worktrees.sh"]}
+PROJECT_CONFIG = ".orchestrate.json"
 
 
 class OrchError(Exception):
@@ -61,7 +75,7 @@ class OrchError(Exception):
 # --- processes -------------------------------------------------------------------------------
 
 
-def run(cmd, cwd=None, timeout=QUICK_TIMEOUT, check=True):
+def run(cmd, cwd=None, timeout=QUICK_TIMEOUT, check=True, env=None):
     """Run without a shell in its own process group; a timeout stops the whole group, so a
     descendant holding the output pipes cannot keep the call waiting."""
     posix = os.name == "posix"
@@ -69,6 +83,7 @@ def run(cmd, cwd=None, timeout=QUICK_TIMEOUT, check=True):
         proc = subprocess.Popen(
             cmd,
             cwd=cwd,
+            env=env,
             stdin=subprocess.DEVNULL,
             stdout=subprocess.PIPE,
             stderr=subprocess.PIPE,
@@ -539,12 +554,20 @@ def cmd_merge(args, repo):
         raise OrchError(f"PR #{args.pr} is closed")
     result = {"pr": args.pr, "sha": sha, "retargeted": [], "remoteBranchDeleted": False}
     delete_branch = not args.keep_branch and not pr["isCrossRepository"] and pr["headRefName"] not in PROTECTED_BRANCHES
+
+    def with_cleanup():
+        if args.no_cleanup:
+            result["cleanup"] = {"skipped": "--no-cleanup"}
+        else:
+            result["cleanup"] = merge_cleanup(repo, pr, sha, args.keep_branch, args.dry_run)
+        return result
+
     if pr["state"] == "OPEN":
         method = choose_merge_method(args.method, repo.api("") or {})
         result["method"] = method
         if args.dry_run:
             result.update({"merged": False, "dryRun": True})
-            return result
+            return with_cleanup()
         merge = gh(["pr", "merge", str(args.pr), "--repo", repo.selector, f"--{method}",
                     "--match-head-commit", sha], repo.cwd, LONG_TIMEOUT, check=False,
                    settled=lambda: repo.pr(args.pr, "state")["state"] == "MERGED")
@@ -561,7 +584,7 @@ def cmd_merge(args, repo):
         result["alreadyMerged"] = True
         if args.dry_run:
             result.update({"merged": True, "dryRun": True})
-            return result
+            return with_cleanup()
     result["merged"] = True
     if delete_branch:
         # Deleting the head branch closes PRs stacked on it, so move them to this PR's base first.
@@ -577,7 +600,64 @@ def cmd_merge(args, repo):
         result["remoteBranchDeleted"] = deleted.returncode == 0
     if not args.no_pull:
         result["localDefaultBranch"] = update_local_default(repo, repo.cwd)
-    return result
+    return with_cleanup()
+
+
+def merge_cleanup(repo, pr, sha, keep_branch, dry_run):
+    """`cleanup --branch <head>` for a merged PR, then the project's own cleanup command. Every
+    failure is reported, never raised: the merge has happened whatever goes wrong here."""
+    branch = pr["headRefName"]
+    report = {}
+    try:
+        if pr["isCrossRepository"]:
+            report["worktree"] = {"ok": True, "skipped": f"the head branch is in a fork; a local {branch} is another branch"}
+        elif branch in PROTECTED_BRANCHES:
+            report["worktree"] = {"ok": True, "skipped": f"{branch} is protected"}
+        else:
+            # The confirmed merged head is the only commit a local branch may be contained in.
+            done = clean_up_worker(repo_root(repo.cwd), branch, None, lambda: [sha], keep_branch=keep_branch, dry_run=dry_run)
+            report["worktree"] = dict({"ok": True}, **done)
+    except CleanupRefused as refusal:
+        report["worktree"] = {"ok": True, "skipped": str(refusal)}
+    except Exception as error:  # noqa: BLE001 - a completed merge stays a success
+        report["worktree"] = {"ok": False, "error": str(error)}
+    try:
+        report["project"] = project_cleanup(repo.cwd, pr, sha, dry_run)
+    except Exception as error:  # noqa: BLE001
+        report["project"] = {"ok": False, "error": str(error)}
+    return report
+
+
+def parse_project_cleanup(text):
+    """The postMergeCleanup argument list in PROJECT_CONFIG's text, or None when it declares none."""
+    config = json.loads(text)
+    if not isinstance(config, dict):
+        raise OrchError(f"{PROJECT_CONFIG} must hold a JSON object")
+    command = config.get("postMergeCleanup")
+    if command is None:
+        return None
+    if not isinstance(command, list) or not command or not all(isinstance(part, str) and part for part in command):
+        raise OrchError(f'{PROJECT_CONFIG}: postMergeCleanup must be a list of arguments, such as ["./scripts/cleanup.sh"]')
+    return command
+
+
+def project_cleanup(cwd, pr, sha, dry_run):
+    """Run the project's post-merge cleanup command, without a shell, in the main checkout."""
+    main = next(w["path"] for w in list_worktrees(repo_root(cwd)) if w["is_main"])
+    path = os.path.join(main, PROJECT_CONFIG)
+    if not os.path.isfile(path):
+        return None
+    with open(path, encoding="utf-8") as handle:
+        command = parse_project_cleanup(handle.read())
+    if command is None:
+        return None
+    result = {"command": command, "cwd": main}
+    if dry_run:
+        return dict(result, dryRun=True)
+    env = dict(os.environ, ORCH_PR=str(pr["number"]), ORCH_BRANCH=pr["headRefName"], ORCH_SHA=sha)
+    done = run(command, cwd=main, timeout=LONG_TIMEOUT, check=False, env=env)
+    output = "\n".join(part.strip() for part in (done.stdout, done.stderr) if part.strip())
+    return dict(result, ok=done.returncode == 0, exitCode=done.returncode, output=output[-1500:])
 
 
 def merged_pr_heads(repo, branch):
@@ -607,39 +687,162 @@ def assess_branch(cwd, branch, heads_fn):
     return {"safe": False, "reason": f"{branch} has {count} commit(s) that are on no remote and in no merged PR"}
 
 
-def cmd_cleanup(args, repo):
-    root = repo_root(repo.cwd)
-    worktrees = list_worktrees(root)
-    if args.worktree:
-        target = os.path.realpath(args.worktree)
-        entry = next((w for w in worktrees if w["path"] == target), None)
-        if entry is None:
-            raise OrchError(f"{target} is not a worktree of this repository")
-        branch = entry["branch"]
-    else:
-        branch = args.branch
-        entry = next((w for w in worktrees if w["branch"] == branch), None)
+def parse_start_time(text):
+    try:
+        return time.strptime(" ".join(text.split()), LOCK_START_FORMAT)
+    except ValueError:
+        return None
+
+
+def process_start(pid):
+    """When a running process started, in seconds since the epoch, or None if ps cannot say."""
+    try:
+        listed = run(["ps", "-o", "lstart=", "-p", str(pid)], check=False, env=dict(os.environ, LC_ALL="C", TZ="UTC"))
+    except OrchError:
+        return None
+    started = parse_start_time(listed.stdout) if listed.returncode == 0 else None
+    return calendar.timegm(started) if started else None
+
+
+def lock_owner(reason):
+    """Whether the process a worktree lock names still holds it. Only a lock shown to be stale
+    (its pid gone, or reused by a process that started later) counts as released; one that names
+    no process, or whose process cannot be compared, counts as held."""
+    found = LOCK_OWNER.search(reason)
+    if not found:
+        return {"reason": reason, "live": True, "why": "the lock names no process"}
+    pid = int(found.group(1))
+    info = {"reason": reason, "pid": pid}
+    if pid <= 0:
+        return dict(info, live=True, why="the lock names no valid process")
+    try:
+        os.kill(pid, 0)
+    except ProcessLookupError:
+        return dict(info, live=False, why=f"pid {pid} is not running")
+    except OSError:  # running, as another user
+        return dict(info, live=True, why=f"pid {pid} is running")
+    locked = parse_start_time(found.group(2))
+    started = process_start(pid)
+    if locked is None or started is None:
+        return dict(info, live=True, why=f"pid {pid} is running; its start time could not be compared")
+    # Claude Code writes the start in UTC; a lock in local time is read either way.
+    candidates = [calendar.timegm(locked)]
+    try:
+        candidates.append(time.mktime(locked))
+    except (OverflowError, ValueError):
+        pass
+    if any(abs(started - when) <= LOCK_START_TOLERANCE for when in candidates):
+        return dict(info, live=True, why=f"pid {pid} is running")
+    return dict(info, live=False, why=f"pid {pid} is now another process")
+
+
+def disk_usage(path):
+    """Bytes a directory takes on disk, a hard-linked file once, without following links."""
+    total, seen, pending = 0, set(), [path]
+    while pending:
+        current = pending.pop()
+        try:
+            info = os.lstat(current)
+        except OSError:
+            continue
+        is_dir = stat.S_ISDIR(info.st_mode)
+        if info.st_nlink > 1 and not is_dir:
+            if (info.st_dev, info.st_ino) in seen:
+                continue
+            seen.add((info.st_dev, info.st_ino))
+        total += info.st_blocks * 512 if hasattr(info, "st_blocks") else info.st_size
+        if is_dir:
+            try:
+                pending.extend(os.path.join(current, name) for name in os.listdir(current))
+            except OSError:
+                pass
+    return total
+
+
+def prune_build_output(path, dry_run=False):
+    """Delete the BUILD_OUTPUT_DIRS in a worktree that git ignores and tracks nothing in, never
+    through a symbolic link. Returns each path with its size and the total."""
+    root = os.path.realpath(path)
+    listed = git(["ls-files", "-z", "--others", "--ignored", "--exclude-standard", "--directory"], root, LONG_TIMEOUT)
+    paths, kept, total = [], [], 0
+    for entry in listed.stdout.split("\0"):
+        relative = entry.rstrip("/")
+        if not entry.endswith("/") or os.path.basename(relative) not in BUILD_OUTPUT_DIRS:
+            continue
+        full = os.path.normpath(os.path.join(root, relative))
+        if not os.path.lexists(full):  # went with a directory above it
+            continue
+        if os.path.islink(full) or os.path.realpath(full) != full or not os.path.isdir(full):
+            kept.append({"path": full, "why": "a symbolic link, or reached through one"})
+            continue
+        if git(["check-ignore", "-q", "--", entry], root, check=False).returncode != 0:
+            kept.append({"path": full, "why": "not ignored by git"})
+            continue
+        if git(["ls-files", "-z", "--", entry], root).stdout:
+            kept.append({"path": full, "why": "holds tracked files"})
+            continue
+        size = disk_usage(full)
+        if not dry_run:
+            try:
+                shutil.rmtree(full)
+            except OSError as error:
+                size -= disk_usage(full)
+                kept.append({"path": full, "why": f"partly deleted: {error}"})
+        paths.append({"path": full, "bytes": size})
+        total += size
+    return {"paths": paths, "bytes": total, "kept": kept}
+
+
+class CleanupRefused(OrchError):
+    """Cleanup would lose work or touch what is not a worker's; nothing was changed."""
+
+    def __init__(self, reason, hint=""):
+        super().__init__(reason)
+        self.hint = hint
+
+
+def clean_up_worker(root, branch, entry, heads_fn, keep_branch=False, discard_unpushed=False, force=False, dry_run=False):
+    """Remove a worker's worktree and local branch once its commits are pushed or merged. A
+    worktree whose lock a running process holds stays, branch included, and loses only its build
+    output; a stale lock is released and the worktree removed like any other."""
+    if entry is None and branch:
+        entry = next((w for w in list_worktrees(root) if w["branch"] == branch), None)
     if entry and entry["is_main"]:
-        raise OrchError("Refusing to remove the main checkout")
+        raise CleanupRefused("Refusing to remove the main checkout")
     here = os.path.realpath(os.getcwd())
     if entry and (here == entry["path"] or here.startswith(entry["path"] + os.sep)):
-        raise OrchError(f"Run this from outside {entry['path']}")
+        raise CleanupRefused(f"Run this from outside {entry['path']}")
     verdict = None
-    if branch and not args.keep_branch:
-        verdict = assess_branch(root, branch, lambda: merged_pr_heads(repo, branch))
-        if not verdict["safe"] and not args.discard_unpushed:
-            raise OrchError(verdict["reason"] + ". Push it first, or pass --discard-unpushed to throw it away. Nothing was removed.")
-    elif entry and not branch and entry["head"] and not args.discard_unpushed:
+    if branch and not keep_branch:
+        verdict = assess_branch(root, branch, heads_fn)
+        if not verdict["safe"] and not discard_unpushed:
+            raise CleanupRefused(verdict["reason"], "Push it first, or pass --discard-unpushed to throw it away.")
+    elif entry and not branch and entry["head"] and not discard_unpushed:
         on_remote = git(["for-each-ref", "--contains", entry["head"], "--format=%(refname)", "refs/remotes"], root, check=False)
         if not on_remote.stdout.strip():
-            raise OrchError(f"{entry['path']} has a detached HEAD {entry['head'][:12]} that is on no remote. "
-                            "Push it first, or pass --discard-unpushed. Nothing was removed.")
+            raise CleanupRefused(f"{entry['path']} has a detached HEAD {entry['head'][:12]} that is on no remote",
+                                 "Push it first, or pass --discard-unpushed.")
     result = {"branch": branch, "worktreeRemoved": None, "branchDeleted": False, "verdict": verdict}
-    if args.dry_run:
+    if dry_run:
         result["dryRun"] = True
+    lock = lock_owner(entry["locked"]) if entry and entry["locked"] else None
+    if lock:
+        result["lock"] = lock
+    if lock and lock["live"]:
+        # Never override a held lock: keep the worktree and the branch checked out in it, and free
+        # the space its build output takes.
+        result["worktreeKept"] = entry["path"]
+        result["buildOutput"] = prune_build_output(entry["path"], dry_run)
+        return result
+    if dry_run:
         return result
     if entry:
-        git(["worktree", "remove"] + (["--force"] if args.force else []) + [entry["path"]], root, LONG_TIMEOUT)
+        if lock:
+            git(["worktree", "unlock", entry["path"]], root)
+        try:
+            git(["worktree", "remove"] + (["--force"] if force else []) + [entry["path"]], root, LONG_TIMEOUT)
+        except OrchError as error:
+            raise OrchError(f"{error} (its stale lock was released)") if lock else error
         result["worktreeRemoved"] = entry["path"]
     if verdict and not verdict.get("missing"):
         if branch in PROTECTED_BRANCHES:
@@ -648,6 +851,23 @@ def cmd_cleanup(args, repo):
         result["branchDeleted"] = True
     git(["worktree", "prune"], root, check=False)
     return result
+
+
+def cmd_cleanup(args, repo):
+    root = repo_root(repo.cwd)
+    entry = None
+    branch = args.branch
+    if args.worktree:
+        target = os.path.realpath(args.worktree)
+        entry = next((w for w in list_worktrees(root) if w["path"] == target), None)
+        if entry is None:
+            raise OrchError(f"{target} is not a worktree of this repository")
+        branch = entry["branch"]
+    try:
+        return clean_up_worker(root, branch, entry, lambda: merged_pr_heads(repo, branch), args.keep_branch,
+                               args.discard_unpushed, args.force, args.dry_run)
+    except CleanupRefused as refusal:
+        raise OrchError(" ".join(part for part in (f"{refusal}.", refusal.hint, "Nothing was removed.") if part))
 
 
 # --- worktrees and branch sync ---------------------------------------------------------------
@@ -1027,16 +1247,18 @@ def build_parser():
     p.add_argument("--dry-run", action="store_true")
     p.set_defaults(handler=cmd_post)
 
-    p = sub.add_parser("merge", help="Merge the accepted head with an allowed method, then update the local default branch.")
+    p = sub.add_parser("merge", help="Merge the accepted head with an allowed method, update the local default branch, then clean up the head branch locally.")
     p.add_argument("--pr", type=int, required=True)
     p.add_argument("--sha", required=True, help="The accepted head commit.")
     p.add_argument("--method", choices=("squash", "merge", "rebase"), help="The project's named method. Default: squash if allowed, else merge.")
-    p.add_argument("--keep-branch", action="store_true", help="Keep the remote head branch.")
+    p.add_argument("--keep-branch", action="store_true", help="Keep the head branch, on GitHub and locally.")
     p.add_argument("--no-pull", action="store_true", help="Do not update the local default branch.")
-    p.add_argument("--dry-run", action="store_true")
+    p.add_argument("--no-cleanup", action="store_true",
+                   help="Leave the head branch's worktree and local branch, and skip the project's postMergeCleanup command.")
+    p.add_argument("--dry-run", action="store_true", help="Change nothing; report the merge method and the cleanup plan.")
     p.set_defaults(handler=cmd_merge)
 
-    p = sub.add_parser("cleanup", help="Remove a worker's worktree and local branch once its work is pushed or merged.")
+    p = sub.add_parser("cleanup", help="Remove a worker's worktree and local branch once its work is pushed or merged; a worktree locked by a running process keeps all but its ignored build output.")
     which = p.add_mutually_exclusive_group(required=True)
     which.add_argument("--branch")
     which.add_argument("--worktree")

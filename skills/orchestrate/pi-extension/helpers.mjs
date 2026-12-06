@@ -30,7 +30,7 @@ const CLOSE_GRACE_MS = 500;
 // group: a descendant that inherited stdout or stderr (a git transport, a hook) would otherwise
 // keep the pipes open, and "close" would wait for it however long it runs.
 export function execCommand(command, args, options = {}) {
-	const { cwd, timeout = 30_000, signal, maxBuffer = 16 * 1024 * 1024 } = options;
+	const { cwd, env, timeout = 30_000, signal, maxBuffer = 16 * 1024 * 1024 } = options;
 	return new Promise((resolve) => {
 		const stdoutDecoder = new StringDecoder("utf8");
 		const stderrDecoder = new StringDecoder("utf8");
@@ -116,7 +116,7 @@ export function execCommand(command, args, options = {}) {
 		};
 
 		try {
-			child = spawn(command, args, { cwd, shell: false, stdio: ["ignore", "pipe", "pipe"], detached: groupKill });
+			child = spawn(command, args, { cwd, env, shell: false, stdio: ["ignore", "pipe", "pipe"], detached: groupKill });
 		} catch (error) {
 			finish(127, error instanceof Error ? error.message : String(error));
 			return;
@@ -377,6 +377,24 @@ export function chooseMergeMethod(requested, allowed) {
 	throw new Error(
 		"The repository allows neither squash merges nor merge commits; pass mergeMethod if the project's instructions name another method.",
 	);
+}
+
+// Checked in at the root of the main checkout; declares the project's own post-merge cleanup,
+// which finalize_pr (and orch.py merge) run after their own: {"postMergeCleanup": ["./scripts/cleanup.sh"]}
+export const PROJECT_CONFIG = ".orchestrate.json";
+
+// The postMergeCleanup argument list in PROJECT_CONFIG's text, or undefined when it declares none.
+export function parseProjectCleanup(text) {
+	const config = JSON.parse(text);
+	if (config === null || typeof config !== "object" || Array.isArray(config)) {
+		throw new Error(`${PROJECT_CONFIG} must hold a JSON object`);
+	}
+	const command = config.postMergeCleanup;
+	if (command === undefined || command === null) return undefined;
+	if (!Array.isArray(command) || !command.length || !command.every((part) => typeof part === "string" && part)) {
+		throw new Error(`${PROJECT_CONFIG}: postMergeCleanup must be a list of arguments, such as ["./scripts/cleanup.sh"]`);
+	}
+	return command;
 }
 
 export function reviewMarker(prNumber, sha) {

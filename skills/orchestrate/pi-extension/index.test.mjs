@@ -18,6 +18,7 @@ import {
 	hasMarkedComment,
 	parseAllowedMergeMethods,
 	parseCodexReview,
+	parseProjectCleanup,
 	planResumeSession,
 	readSessionHeader,
 	resolveExpectedHeadSha,
@@ -761,6 +762,25 @@ test("the JS rules and their copies in scripts/orch.py agree", async () => {
 	];
 	const statuses = ["passed", "skipped", "none", "findings", "failed", "pending"];
 	const gates = statuses.flatMap((ci) => statuses.map((codexStatus) => [ci, codexStatus]));
+	const projects = [
+		"{}",
+		'{"postMergeCleanup": null}',
+		'{"postMergeCleanup": ["./scripts/cleanup-worktrees.sh"]}',
+		'{"postMergeCleanup": ["tool", "--flag x"], "other": 1}',
+		'{"postMergeCleanup": "./scripts/cleanup-worktrees.sh"}',
+		'{"postMergeCleanup": []}',
+		'{"postMergeCleanup": ["tool", ""]}',
+		'{"postMergeCleanup": ["tool", 3]}',
+		'["./scripts/cleanup-worktrees.sh"]',
+		"null",
+	];
+	const project = (text) => {
+		try {
+			return parseProjectCleanup(text) ?? null;
+		} catch (error) {
+			return { error: error.message };
+		}
+	};
 
 	const scripts = path.join(path.dirname(new URL(import.meta.url).pathname), "..", "scripts");
 	const program = [
@@ -768,18 +788,30 @@ test("the JS rules and their copies in scripts/orch.py agree", async () => {
 		`sys.path.insert(0, ${JSON.stringify(scripts)})`,
 		"import orch",
 		"data = json.load(sys.stdin)",
+		"def project(text):",
+		"  try:",
+		"    return orch.parse_project_cleanup(text)",
+		"  except orch.OrchError as error:",
+		"    return {'error': str(error)}",
 		"print(json.dumps({",
 		"  'bodies': [orch.fill_delivery_record(b, v)[0] for b, v in data['bodies']],",
 		"  'codex': [orch.parse_codex_review(c, i, r, 'head', data['since'] / 1000) for c, i, r in data['codex']],",
 		"  'gates': [orch.gate_outcome(ci, cx) for ci, cx in data['gates']],",
+		"  'projects': [project(text) for text in data['projects']],",
 		"}))",
 	].join("\n");
-	const input = JSON.stringify({ bodies, codex, gates, since });
+	const input = JSON.stringify({ bodies, codex, gates, since, projects });
 	const python = fs.existsSync("/usr/bin/python3") ? "/usr/bin/python3" : "python3";
 	const { execFileSync } = await import("node:child_process");
 	const py = JSON.parse(execFileSync(python, ["-B", "-c", program], { input, encoding: "utf8" }));
 
 	assert.deepEqual(py.bodies, bodies.map(([body, values]) => fillDeliveryRecord(body, values)));
+	assert.deepEqual(py.projects, projects.map(project));
+	assert.deepEqual(projects.map(project).slice(2, 5), [
+		["./scripts/cleanup-worktrees.sh"],
+		["tool", "--flag x"],
+		{ error: '.orchestrate.json: postMergeCleanup must be a list of arguments, such as ["./scripts/cleanup.sh"]' },
+	]);
 	assert.deepEqual(py.codex, codex.map(([comments, inline, reactions]) => parseCodexReview(comments, inline, reactions, "head", since)));
 	assert.deepEqual(
 		py.gates.map((gate) => ({ settled: gate.settled, gatesPassed: gate.gatesPassed, outcome: gate.settled ? gate.outcome : undefined })),
