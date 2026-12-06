@@ -724,6 +724,17 @@ class MergeTimeCleanupTest(SandboxTest):
         self.assertEqual(sh(worktree, "git", "rev-parse", "HEAD"), later)
         self.assertTrue(os.path.isfile(os.path.join(worktree, "target", "debug", "app")))
 
+    def test_the_project_command_runs_only_from_the_default_branch(self):
+        _, head = self.worker("57-review")
+        self.box.pr(57, head, "57-review")
+        marker = os.path.join(self.box.root, "hook.json")
+        self.hook_writes(marker)
+        sh(self.box.repo, "git", "switch", "-q", "-c", "checking-a-pr")
+        merged = self.box.orch("merge", "--pr", "57", "--sha", head, "--no-pull")
+        self.assertEqual(merged["_exit"], 0, merged)
+        self.assertIn("on checking-a-pr, not main", merged["cleanup"]["project"]["skipped"])
+        self.assertFalse(os.path.exists(marker))
+
     def test_no_cleanup_and_dry_run_touch_nothing(self):
         worktree, head = self.worker("55-keep")
         self.box.pr(55, head, "55-keep")

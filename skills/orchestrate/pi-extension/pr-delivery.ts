@@ -375,7 +375,12 @@ export function registerPrDelivery(
 					try {
 						const main = worktrees.find((entry) => entry.isMain);
 						const config = main ? path.join(main.path, PROJECT_CONFIG) : undefined;
-						const command = config && existsSync(config) ? parseProjectCleanup(readFileSync(config, "utf8")) : undefined;
+						const declared = config !== undefined && existsSync(config);
+						// On a PR branch the declaration is unreviewed; finalize_pr updates and reads main only.
+						if (declared && main?.branch !== "main") {
+							notes.push(`Project post-merge cleanup skipped: the main checkout is on ${main?.branch ?? "a detached HEAD"}, not main.`);
+						}
+						const command = declared && main?.branch === "main" ? parseProjectCleanup(readFileSync(config, "utf8")) : undefined;
 						if (main && command) {
 							const env = { ...process.env, ORCH_PR: String(pr.number), ORCH_BRANCH: pr.headRefName, ORCH_SHA: targetHeadSha };
 							const outcome = await commands.run(command[0], command.slice(1), { cwd: main.path, env, timeout: LONG_TIMEOUT_MS });

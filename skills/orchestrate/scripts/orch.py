@@ -559,7 +559,7 @@ def cmd_merge(args, repo):
         if args.no_cleanup:
             result["cleanup"] = {"skipped": "--no-cleanup"}
         else:
-            result["cleanup"] = merge_cleanup(repo, pr, sha, args.keep_branch, args.dry_run)
+            result["cleanup"] = merge_cleanup(repo, pr, sha, args.dry_run)
         return result
 
     if pr["state"] == "OPEN":
@@ -603,7 +603,7 @@ def cmd_merge(args, repo):
     return with_cleanup()
 
 
-def merge_cleanup(repo, pr, sha, keep_branch, dry_run):
+def merge_cleanup(repo, pr, sha, dry_run):
     """`cleanup --branch <head>` for a merged PR, then the project's own cleanup command. Every
     failure is reported, never raised: the merge has happened whatever goes wrong here."""
     branch = pr["headRefName"]
@@ -615,14 +615,14 @@ def merge_cleanup(repo, pr, sha, keep_branch, dry_run):
             report["worktree"] = {"ok": True, "skipped": f"{branch} is protected"}
         else:
             # The confirmed merged head is the only commit a local branch may be contained in.
-            done = clean_up_worker(repo_root(repo.cwd), branch, None, lambda: [sha], keep_branch=keep_branch, dry_run=dry_run)
+            done = clean_up_worker(repo_root(repo.cwd), branch, None, lambda: [sha], dry_run=dry_run)
             report["worktree"] = dict({"ok": True}, **done)
     except CleanupRefused as refusal:
         report["worktree"] = {"ok": True, "skipped": str(refusal)}
     except Exception as error:  # noqa: BLE001 - a completed merge stays a success
         report["worktree"] = {"ok": False, "error": str(error)}
     try:
-        report["project"] = project_cleanup(repo.cwd, pr, sha, dry_run)
+        report["project"] = project_cleanup(repo, pr, sha, dry_run)
     except Exception as error:  # noqa: BLE001
         report["project"] = {"ok": False, "error": str(error)}
     return report
@@ -641,12 +641,17 @@ def parse_project_cleanup(text):
     return command
 
 
-def project_cleanup(cwd, pr, sha, dry_run):
-    """Run the project's post-merge cleanup command, without a shell, in the main checkout."""
-    main = next(w["path"] for w in list_worktrees(repo_root(cwd)) if w["is_main"])
+def project_cleanup(repo, pr, sha, dry_run):
+    """Run the project's post-merge cleanup command, without a shell, in the main checkout, and
+    only while that checkout is on the default branch: on a PR branch the command is unreviewed."""
+    checkout = next(w for w in list_worktrees(repo_root(repo.cwd)) if w["is_main"])
+    main = checkout["path"]
     path = os.path.join(main, PROJECT_CONFIG)
     if not os.path.isfile(path):
         return None
+    if checkout["branch"] != repo.default_branch:
+        on = checkout["branch"] or "a detached HEAD"
+        return {"ok": True, "skipped": f"the main checkout is on {on}, not {repo.default_branch}; {PROJECT_CONFIG} not read"}
     with open(path, encoding="utf-8") as handle:
         command = parse_project_cleanup(handle.read())
     if command is None:
@@ -715,6 +720,8 @@ def lock_owner(reason):
     info = {"reason": reason, "pid": pid}
     if pid <= 0:
         return dict(info, live=True, why="the lock names no valid process")
+    if os.name != "posix":  # os.kill(pid, 0) would terminate it on Windows
+        return dict(info, live=True, why="processes cannot be checked on this system")
     try:
         os.kill(pid, 0)
     except ProcessLookupError:
@@ -1251,7 +1258,7 @@ def build_parser():
     p.add_argument("--pr", type=int, required=True)
     p.add_argument("--sha", required=True, help="The accepted head commit.")
     p.add_argument("--method", choices=("squash", "merge", "rebase"), help="The project's named method. Default: squash if allowed, else merge.")
-    p.add_argument("--keep-branch", action="store_true", help="Keep the head branch, on GitHub and locally.")
+    p.add_argument("--keep-branch", action="store_true", help="Keep the remote head branch.")
     p.add_argument("--no-pull", action="store_true", help="Do not update the local default branch.")
     p.add_argument("--no-cleanup", action="store_true",
                    help="Leave the head branch's worktree and local branch, and skip the project's postMergeCleanup command.")
