@@ -48,6 +48,10 @@ GRACE = 30  # seconds a signalled command gets to exit before SIGKILL
 TIME_LIMIT = 90 * 60  # seconds a command may run when neither --time-limit nor $SIMQ_TIME_LIMIT says
 LEFTOVER_GRACE = 5  # seconds what the command left running gets after SIGTERM, before SIGKILL
 SERVED_TTL = 86400  # seconds a session's last turn is remembered
+# Deadlines for simq's own simctl calls, so that a wedged simulator cannot hold a slot for good.
+BOOT_TIMEOUT = 5 * 60  # seconds from the start of the boot until the device is up
+SHUTDOWN_TIMEOUT = 2 * 60  # seconds `simctl shutdown` gets
+LIST_TIMEOUT = 60  # seconds `simctl list` gets
 
 
 def env_number(name, default, cast):
@@ -350,13 +354,40 @@ def runtime_label(key):
     return "%s %s.%s" % m.groups() if m else key
 
 
-def list_devices(*extra):
-    r = subprocess.run(["xcrun", "simctl", "list", "devices"] + list(extra) + ["-j"],
-                       capture_output=True, text=True)
-    if r.returncode:
-        fail("xcrun simctl list devices failed: " + r.stderr.strip())
+class SimctlTimeout(Exception):
+    pass
+
+
+def simctl(args, timeout):
+    """Run `xcrun simctl <args>`: (exit status, stdout, stderr). Past timeout seconds it is killed
+    and SimctlTimeout raised."""
+    p = subprocess.Popen(["xcrun", "simctl"] + args, stdout=subprocess.PIPE, stderr=subprocess.PIPE,
+                         text=True)
+    try:
+        out, err = p.communicate(timeout=timeout)
+    except BaseException as e:
+        # A timeout, or a signal's Interrupted: leave nothing running behind.
+        try:
+            p.kill()
+            p.wait(timeout=5)
+        except (OSError, subprocess.TimeoutExpired):
+            pass
+        if isinstance(e, subprocess.TimeoutExpired):
+            raise SimctlTimeout("`xcrun simctl %s` did not finish within %s"
+                                % (" ".join(args), duration_label(timeout))) from None
+        raise
+    return p.returncode, out, err
+
+
+def list_devices():
+    try:
+        rc, out, err = simctl(["list", "devices", "-j"], LIST_TIMEOUT)
+    except SimctlTimeout as e:
+        fail("%s; CoreSimulator may be stuck" % e)
+    if rc:
+        fail("xcrun simctl list devices failed: " + err.strip())
     devices = []
-    for runtime, items in json.loads(r.stdout).get("devices", {}).items():
+    for runtime, items in json.loads(out).get("devices", {}).items():
         for d in items:
             d = dict(d)
             d["runtime"] = runtime_label(runtime)
@@ -409,6 +440,7 @@ class Run:
         self.signals = []
         self.signal_time = None
         self.timed_out = False
+        self.boot_timed_out = False
         self.closing = False
         # Readers from older simq versions ignore keys they do not know (time_limit, deadline).
         self.info = {"pid": os.getpid(), "session": session_id(),
@@ -524,6 +556,7 @@ class Run:
             say("fake device %s: skipping boot" % udid)
             self.info["booted_by_simq"] = True
             return
+        start = time.monotonic()
         state = device_state(udid)
         if state == "Shutting Down":
             deadline = time.monotonic() + 120
@@ -538,14 +571,24 @@ class Run:
             say("%s was already %s before simq; it stays booted after the run (simq only shuts down "
                 "what it booted). If you booted it, shut it down with `xcrun simctl shutdown %s`."
                 % (device_label(self.device), state.lower(), udid))
-        start = time.monotonic()
         self.aux = subprocess.Popen(["xcrun", "simctl", "bootstatus", udid, "-b"],
                                     stdout=subprocess.PIPE, stderr=subprocess.STDOUT, text=True)
-        out, _ = self.aux.communicate()
+        try:
+            out, _ = self.aux.communicate(timeout=max(start + BOOT_TIMEOUT - time.monotonic(), 1))
+        except subprocess.TimeoutExpired:
+            # Read nothing more: what simctl started may keep the pipe open.
+            self.stop_aux()
+            self.aux = None
+            self.boot_timed_out = True
+            fail(self.boot_timeout_message())
         rc, self.aux = self.aux.returncode, None
         if rc:
             fail("booting %s failed (simctl bootstatus exit %d):\n%s" % (device_label(self.device), rc, out.strip()))
         say("booted in %ds" % (time.monotonic() - start))
+
+    def boot_timeout_message(self):
+        return "%s was not up %s after simq started booting it; stopped waiting" % (
+            device_label(self.device), duration_label(BOOT_TIMEOUT))
 
     def run_command(self):
         self.info["phase"] = "running"
@@ -646,16 +689,35 @@ class Run:
             self.save()
             if FAKE:
                 say("fake device %s: skipping shutdown" % self.device["udid"])
+                down = True
             else:
-                r = subprocess.run(["xcrun", "simctl", "shutdown", self.device["udid"]], capture_output=True, text=True)
-                if r.returncode and "current state: Shutdown" not in r.stderr:
-                    say("shutting down %s failed: %s" % (device_label(self.device), r.stderr.strip()))
-                else:
-                    say("shut down %s" % device_label(self.device))
+                down = self.shut_down()
+            # A device this run did not shut down keeps an earlier run's mark for `simq status`.
+            if down:
+                unlink(os.path.join(ORPHANS_DIR, self.device["udid"] + ".json"))
         unlink(slot_info(self.slot))
-        unlink(os.path.join(ORPHANS_DIR, self.device["udid"] + ".json"))
         os.close(self.slot_fd)
         say("released slot %d after %s" % (self.slot, ago(self.info["started"])))
+
+    def shut_down(self):
+        """Shut down the device simq booted: True once it is down. When simctl fails or runs past
+        SHUTDOWN_TIMEOUT, leave the device to `simq status` and say so; the slot goes all the same."""
+        try:
+            rc, _, err = simctl(["shutdown", self.device["udid"]], SHUTDOWN_TIMEOUT)
+        except SimctlTimeout as e:
+            reason = str(e)
+        else:
+            if not rc or "current state: Shutdown" in err:
+                say("shut down %s" % device_label(self.device))
+                return True
+            reason = "`xcrun simctl shutdown` failed: %s" % err.strip()
+        say("could not shut down %s: %s. `simq status` lists it while it stays up; shut it down with "
+            "`xcrun simctl shutdown %s`." % (device_label(self.device), reason, self.device["udid"]))
+        # Kept as a dead holder's device is (take_slot), with the reason for `simq status`.
+        os.makedirs(ORPHANS_DIR, exist_ok=True)
+        record = dict(self.info, shutdown_failed="%s, at %s" % (reason, clock(time.time())))
+        write_json(os.path.join(ORPHANS_DIR, self.device["udid"] + ".json"), record)
+        return False
 
 
 def nested_run(device, command):
@@ -759,6 +821,8 @@ def cmd_run(args):
         # Last, for callers that keep only the tail of the output.
         say("exit %d: %s. A run that needs longer passes --time-limit or sets $SIMQ_TIME_LIMIT."
             % (EXIT_TIME_LIMIT, run.time_limit_message()))
+    elif run.boot_timed_out and rc == EXIT_SIMQ:
+        say("exit %d: %s. The command did not run." % (EXIT_SIMQ, run.boot_timeout_message()))
     return rc
 
 
@@ -802,18 +866,25 @@ def cmd_status(args):
         return 0
     held_udids = {info.get("device", {}).get("udid") for _, info in held}
     orphans = orphan_records()
-    loose = [d for d in list_devices("booted") if d["udid"] not in held_udids]
+    devices = list_devices()
+    # Not only "Booted": a device whose shutdown hung may stay "Shutting Down".
+    up = {d["udid"] for d in devices if d.get("state", "Shutdown") != "Shutdown"}
+    loose = [d for d in devices if d["udid"] in up and d["udid"] not in held_udids]
     print("booted simulators no slot holds (%d):" % len(loose))
     for d in loose:
         line = "  %s %s (%s)" % (d["name"], d["udid"], d["runtime"])
+        if d.get("state") != "Booted":
+            line += ", %s" % d.get("state", "?").lower()
         rec = orphans.get(d["udid"])
-        if rec:
+        if rec and rec.get("shutdown_failed"):
+            line += " - booted by simq pid %d, which could not shut it down (%s); cwd %s" % (
+                rec["pid"], rec["shutdown_failed"], rec.get("cwd", "?"))
+        elif rec:
             line += " - booted by simq pid %d, which died; cwd %s" % (rec["pid"], rec.get("cwd", "?"))
         print(line)
-    # Forget dead runs whose device has been shut down since.
-    booted = {d["udid"] for d in loose}
+    # Forget the devices of dead or failed runs once they are shut down, not while a slot uses them.
     for udid in orphans:
-        if udid not in booted:
+        if udid not in up:
             unlink(os.path.join(ORPHANS_DIR, udid + ".json"))
     return 0
 

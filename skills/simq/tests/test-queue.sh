@@ -3,7 +3,8 @@
 # the slot cap holds, a SIGKILLed holder or waiter frees its place, exit statuses pass through,
 # a signalled run still takes the shutdown step, what the command starts does not outlive the slot,
 # sessions take turns, nested or clashing runs are handled, and a command past its time limit is
-# stopped with its slot released.
+# stopped with its slot released. The last cases run without the fake device, against a stand-in
+# xcrun on PATH that knows two made-up devices: a simctl call that hangs is stopped at its deadline.
 # Usage: tests/test-queue.sh   (state goes to a temp dir under $TMPDIR). Bash 3.2 compatible.
 set -u
 
@@ -46,6 +47,25 @@ gone() {
     sleep 0.1
     n=$((n + 1))
   done
+}
+# Wait up to $1 seconds for background job $2: its exit status, or 99 after killing it, so that a
+# run that hangs fails its case instead of the whole suite.
+wait_bounded() {
+  local n=0
+  while kill -0 "$2" 2>/dev/null && [ "$n" -lt $(($1 * 10)) ]; do sleep 0.1; n=$((n + 1)); done
+  if kill -0 "$2" 2>/dev/null; then
+    kill -9 "$2"
+    wait "$2" 2>/dev/null
+    return 99
+  fi
+  wait "$2"
+}
+# Run a command for at most $1 seconds, as wait_bounded.
+bounded() {
+  local limit=$1
+  shift
+  "$@" &
+  wait_bounded "$limit" $!
 }
 
 echo "== 4 concurrent runs, 2 slots"
@@ -285,6 +305,149 @@ expect "what it started is gone" gone "$(cat "$T/left-stuck.pid")"
 expect "both slots are free afterwards" [ "$("$SIMQ" status | grep -c ': free$')" -eq 2 ]
 echo "--- the stuck run's output:"
 sed 's/^/    /' "$T/stuck.log"
+
+echo "== simctl deadlines, through a stand-in xcrun"
+# These runs go without the fake device, so simq's own simctl calls happen, but against a
+# stand-in xcrun first on PATH. Its two devices are made up: were the real xcrun reached
+# instead, simq would find no such device and exit 125 before booting anything.
+mkdir "$T/stub"
+cat >"$T/stub/xcrun" <<EOF
+#!/bin/bash
+# Stand-in for xcrun: simctl list, bootstatus and shutdown for SIMQ-STUB-1 and SIMQ-STUB-2, with
+# each device's state in a file. \$STUB_HANG names the subcommand that hangs instead.
+S="$T/stub"
+EOF
+cat >>"$T/stub/xcrun" <<'EOF'
+[ "$1" = simctl ] || { echo "stand-in xcrun: unexpected call: $*" >&2; exit 64; }
+hang() { echo $$ >"$S/../left-stub-$1.pid"; exec sleep 60; }
+case "$2" in
+  list)
+    [ "${STUB_HANG:-}" = list ] && hang list
+    printf '{"devices":{"com.apple.CoreSimulator.SimRuntime.iOS-18-0":['
+    sep=
+    for u in SIMQ-STUB-1 SIMQ-STUB-2; do
+      state=$(cat "$S/$u.state" 2>/dev/null || echo Shutdown)
+      printf '%s{"udid":"%s","name":"%s","state":"%s","isAvailable":true}' "$sep" "$u" "$u" "$state"
+      sep=,
+    done
+    echo ']}}' ;;
+  bootstatus)
+    echo Booting >"$S/$3.state"
+    [ "${STUB_HANG:-}" = bootstatus ] && hang bootstatus
+    echo Booted >"$S/$3.state" ;;
+  shutdown)
+    echo "Shutting Down" >"$S/$3.state"
+    [ "${STUB_HANG:-}" = shutdown ] && hang shutdown
+    echo Shutdown >"$S/$3.state" ;;
+  *) echo "stand-in xcrun: unexpected call: $*" >&2; exit 64 ;;
+esac
+EOF
+chmod +x "$T/stub/xcrun"
+# simq with deadlines short enough to wait out: bin/simq loaded as a module, its three simctl
+# deadlines lowered, then run as the command would be. No bytecode is written next to it.
+cat >"$T/simq-short" <<EOF
+#!/usr/bin/env python3
+import sys
+import types
+
+path = """$SIMQ"""
+simq = types.ModuleType("simq")
+simq.__file__ = path
+with open(path) as f:
+    exec(compile(f.read(), path, "exec"), simq.__dict__)
+for name, seconds in (("BOOT_TIMEOUT", 5), ("SHUTDOWN_TIMEOUT", 2), ("LIST_TIMEOUT", 1)):
+    if not hasattr(simq, name):
+        sys.exit("simq-short: %s has no %s" % (path, name))
+    setattr(simq, name, seconds)
+sys.exit(simq.main(sys.argv[1:]))
+EOF
+chmod +x "$T/simq-short"
+SHORT="$T/simq-short"
+export SIMQ_FAKE_DEVICE=0 SIMQ_SLOTS=1 PATH="$T/stub:$PATH"
+if [ "$(command -v xcrun)" != "$T/stub/xcrun" ]; then
+  not_ok "xcrun is the stand-in on PATH (got $(command -v xcrun)); skipping the cases that need it"
+  echo "queue: $pass passed, $failed failed"
+  exit 1
+fi
+state() { cat "$T/stub/$1.state" 2>/dev/null || echo Shutdown; }
+
+# The stand-in boots the device before the command runs and shuts it down after.
+bounded 20 "$SHORT" run --device SIMQ-STUB-1 -- sh -c 'cat "$0/stub/$SIMQ_DEVICE.state"' "$T" \
+  >"$T/stub-ok.log" 2>&1
+rc=$?
+expect "a run through the stand-in xcrun exits 0 (got $rc)" [ "$rc" -eq 0 ]
+expect "the command saw the device booted" grep -q '^Booted$' "$T/stub-ok.log"
+expect "the device is shut down after the run (state: $(state SIMQ-STUB-1))" [ "$(state SIMQ-STUB-1)" = Shutdown ]
+
+# simctl list hangs: the run ends before it queues, and so does status.
+t0=$(date +%s)
+STUB_HANG=list bounded 20 "$SHORT" run --device SIMQ-STUB-1 -- touch "$T/list.ran" >"$T/list.log" 2>&1
+rc=$?
+dt=$(($(date +%s) - t0))
+expect "a hung simctl list ends the run with 125 (got $rc)" [ "$rc" -eq 125 ]
+expect "at its 1 s deadline (${dt}s)" within 0 15 "$dt"
+expect "the message names the call that hung" grep -q '`xcrun simctl list devices -j` did not finish within 1s' "$T/list.log"
+expect "the command never ran" [ ! -e "$T/list.ran" ]
+expect "the hung simctl list is gone" gone "$(cat "$T/left-stub-list.pid")"
+STUB_HANG=list bounded 20 "$SHORT" status >"$T/list-status.txt" 2>&1
+rc=$?
+expect "status with a hung simctl list exits 125 (got $rc)" [ "$rc" -eq 125 ]
+
+# simctl bootstatus hangs: the run gives up on the boot, still shuts the device down and frees the slot.
+t0=$(date +%s)
+STUB_HANG=bootstatus "$SHORT" run --device SIMQ-STUB-1 -- touch "$T/boot.ran" >"$T/boot.log" 2>&1 &
+bpid=$!
+wait_file 10 "$T/left-stub-bootstatus.pid" || not_ok "the stand-in's bootstatus started"
+"$SHORT" status >"$T/boot-status.txt" 2>&1
+wait_bounded 30 "$bpid"
+rc=$?
+dt=$(($(date +%s) - t0))
+expect "a hung boot ends the run with 125 (got $rc)" [ "$rc" -eq 125 ]
+expect "at its 5 s deadline (${dt}s)" within 4 15 "$dt"
+expect "status showed the run booting" grep -q "slot 1: pid $bpid, booting since" "$T/boot-status.txt"
+expect "stderr says the device did not come up" grep -q 'SIMQ-STUB-1 was not up 5s after simq started booting it' "$T/boot.log"
+expect "the hung bootstatus is gone" gone "$(cat "$T/left-stub-bootstatus.pid")"
+expect "the command never ran" [ ! -e "$T/boot.ran" ]
+expect "the device it began to boot is shut down (state: $(state SIMQ-STUB-1))" [ "$(state SIMQ-STUB-1)" = Shutdown ]
+expect "the slot is released" grep -q 'released slot 1' "$T/boot.log"
+expect "the last line says why simq exits 125" sh -c "tail -1 '$T/boot.log' | grep -q '^simq: exit 125: SIMQ-STUB-1 was not up'"
+
+# simctl shutdown hangs: the run keeps its command's status and frees the slot; status keeps
+# showing the device until it is shut down.
+t0=$(date +%s)
+STUB_HANG=shutdown bounded 30 "$SHORT" run --device SIMQ-STUB-2 -- sh -c 'exit 3' >"$T/down.log" 2>&1
+rc=$?
+dt=$(($(date +%s) - t0))
+expect "a hung shutdown keeps the command's exit status (3, got $rc)" [ "$rc" -eq 3 ]
+expect "and gives up at its 2 s deadline (${dt}s)" within 1 15 "$dt"
+expect "stderr says the device is left up" \
+  grep -q 'could not shut down SIMQ-STUB-2: `xcrun simctl shutdown SIMQ-STUB-2` did not finish within 2s' "$T/down.log"
+expect "the hung shutdown is gone" gone "$(cat "$T/left-stub-shutdown.pid")"
+expect "the slot is released" grep -q 'released slot 1' "$T/down.log"
+"$SHORT" status >"$T/down-status.txt" 2>&1
+expect "status lists the device, still shutting down, as the run's" \
+  grep -q '^  SIMQ-STUB-2 SIMQ-STUB-2 (iOS 18.0), shutting down - booted by simq pid [0-9]*, which could not shut it down' \
+  "$T/down-status.txt"
+# The device stays up. The next run on it gets the slot and uses the device as it is; neither
+# that run nor a status while it holds the device drops the mark.
+echo Booted >"$T/stub/SIMQ-STUB-2.state"
+bounded 20 "$SHORT" run --device SIMQ-STUB-2 -- "$SHORT" status >"$T/during-status.txt" 2>/dev/null
+rc=$?
+expect "the next run gets the slot (exit $rc)" [ "$rc" -eq 0 ]
+expect "and the status it ran saw it hold the device" grep -q '^    device:  SIMQ-STUB-2$' "$T/during-status.txt"
+"$SHORT" status >"$T/after-status.txt" 2>&1
+expect "the device is still marked as the hung run's after that run" \
+  grep -q '^  SIMQ-STUB-2 SIMQ-STUB-2 (iOS 18.0) - booted by simq pid [0-9]*, which could not shut it down' \
+  "$T/after-status.txt"
+# Once the device is down, status forgets the run: booted again later, it is no longer the run's.
+echo Shutdown >"$T/stub/SIMQ-STUB-2.state"
+"$SHORT" status >/dev/null 2>&1
+echo Booted >"$T/stub/SIMQ-STUB-2.state"
+"$SHORT" status >"$T/later-status.txt" 2>&1
+expect "status forgets the run once its device was seen shut down" \
+  grep -q '^  SIMQ-STUB-2 SIMQ-STUB-2 (iOS 18.0)$' "$T/later-status.txt"
+echo "--- status after the hung shutdown:"
+sed 's/^/    /' "$T/down-status.txt"
 
 echo "queue: $pass passed, $failed failed"
 [ "$failed" -eq 0 ]
