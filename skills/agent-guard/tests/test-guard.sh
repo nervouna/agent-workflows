@@ -176,12 +176,18 @@ if [ -f "$SKILL/../simq/bin/simq" ]; then
   check block "$HOME" "xcodebuild test -scheme A -destination id=$U1"
   check block "$HOME" "xcrun simctl boot $U1"
   check allow "$HOME" "simq run --device $U1 -- xcodebuild test -scheme A -destination id=$U1"
+  check allow "$HOME" "simq run --device $U1 --time-limit 45m -- xcodebuild test -scheme A -destination id=$U1"
+  check allow "$HOME" "simq run --time-limit=2h --device $U1 -- xcodebuild test -scheme A -destination id=$U1"
   says "simq: refused \`xcodebuild test\` outside \`simq run\`" "$HOME" "xcodebuild test -scheme A"
   says "\"$(cd "$SKILL/.." && pwd)/simq/bin/simq\" run --device" "$HOME" "xcodebuild test -scheme A"
   says "put -derivedDataPath on the xcodebuild after \`simq run" "$WT" "xcodebuild test -scheme A"
   check block "$WT" "simq run --device $U1 -- xcodebuild test -scheme A -destination id=$U1"
   check block "$WT" "simq run --device $U1 -- bash -c 'xcodebuild build-for-testing -scheme A && xcodebuild test-without-building -scheme A'"
   check allow "$WT" "simq run --device $U1 -- xcodebuild -derivedDataPath build/DerivedData test -scheme A -destination id=$U1"
+  # The time-limit flag, in either spelling, does not hide the command simq runs.
+  check block "$WT" "simq run --device $U1 --time-limit 45m -- xcodebuild test -scheme A -destination id=$U1"
+  check block "$WT" "simq run --time-limit=45m --device $U1 -- xcodebuild test -scheme A -destination id=$U1"
+  check allow "$WT" "simq run --time-limit=45m --device $U1 -- xcodebuild -derivedDataPath build/DerivedData test -scheme A -destination id=$U1"
   says "simq run --device $U1 -- xcodebuild -derivedDataPath build/DerivedData test" "$WT" "simq run --device $U1 -- xcodebuild test -scheme A"
 else
   echo "skip: simq is not installed next to agent-guard"

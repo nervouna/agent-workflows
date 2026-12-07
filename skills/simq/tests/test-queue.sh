@@ -2,7 +2,8 @@
 # simq queue test with fake devices (SIMQ_FAKE_DEVICE=1: no simctl, no boot or shutdown):
 # the slot cap holds, a SIGKILLed holder or waiter frees its place, exit statuses pass through,
 # a signalled run still takes the shutdown step, what the command starts does not outlive the slot,
-# sessions take turns, and nested or clashing runs are handled.
+# sessions take turns, nested or clashing runs are handled, and a command past its time limit is
+# stopped with its slot released.
 # Usage: tests/test-queue.sh   (state goes to a temp dir under $TMPDIR). Bash 3.2 compatible.
 set -u
 
@@ -10,6 +11,7 @@ SIMQ="$(cd "$(dirname "$(readlink -f "${BASH_SOURCE[0]}")")/.." && pwd)/bin/simq
 T=$(mktemp -d "${TMPDIR:-/tmp}/simq-test.XXXXXX")
 # One session unless a test says otherwise, so a run from inside Claude Code and one from a terminal behave alike.
 export XDG_STATE_HOME="$T/state" SIMQ_FAKE_DEVICE=1 SIMQ_STATUS_INTERVAL=1 CLAUDE_CODE_SESSION_ID=sess-test
+unset SIMQ_TIME_LIMIT
 pass=0
 failed=0
 
@@ -34,6 +36,8 @@ wait_file() {
   while [ ! -e "$2" ] && [ "$n" -lt $(($1 * 10)) ]; do sleep 0.1; n=$((n + 1)); done
   [ -e "$2" ]
 }
+# True if $3 lies between $1 and $2, both included.
+within() { [ "$3" -ge "$1" ] && [ "$3" -le "$2" ]; }
 # True once process $1 is gone, waiting up to 1 s for it to be reaped.
 gone() {
   local n=0
@@ -73,6 +77,11 @@ grep -q 'device:  fake-' "$T/status.txt" && grep -q 'command: sh -c' "$T/status.
   ok "status shows device and command" || not_ok "status shows device and command"
 grep -h 'waiting for a free slot' "$T"/run-*.log >/dev/null &&
   ok "waiters print a status line" || not_ok "waiters print a status line"
+grep -h 'running since .*time limit in 1h29m), fake-' "$T"/run-*.log >/dev/null &&
+  ok "the status line gives each holder's time left" || not_ok "the status line gives each holder's time left"
+expect "status shows a holder's default time limit and the time left" \
+  [ "$(grep -c '^    limit:   1h30m, 1h29m left$' "$T/status.txt")" -eq 2 ]
+expect "status shows a waiter's time limit" [ "$(grep -c '^    limit:   1h30m$' "$T/status.txt")" -eq 2 ]
 echo "--- status during the run:"
 sed 's/^/    /' "$T/status.txt"
 
@@ -195,6 +204,87 @@ rc=$?
 expect "a second run on a device in use is refused (exit $rc)" [ "$rc" -eq 125 ]
 expect "the refusal names the holder" grep -q "already in use by slot 1 (pid $dpid" "$T/clash.log"
 wait "$dpid"
+
+echo "== time limit"
+export SIMQ_SLOTS=1
+"$SIMQ" run --device fake-h -- sh -c 'touch "$0/h.started"; sleep 6' "$T" >"$T/h.log" 2>&1 &
+hpid=$!
+wait_file 10 "$T/h.started" || not_ok "holder H started"
+# While H holds the only slot, a bad limit is refused at once, before the run queues.
+t0=$(date +%s)
+rcs=""
+# The last one has 400 digits, too many for a float.
+for bad in 5x -1 nan 1e3 "1h 30m" "" "$(printf '9%.0s' $(seq 400))"; do
+  "$SIMQ" run --device fake-bad --time-limit "$bad" -- touch "$T/bad.ran" 2>>"$T/bad.log"
+  rcs="$rcs $?"
+done
+SIMQ_TIME_LIMIT=soon "$SIMQ" run --device fake-bad -- touch "$T/bad.ran" 2>>"$T/bad.log"
+rcs="$rcs $?"
+dt=$(($(date +%s) - t0))
+expect "bad limits exit 125 (got$rcs)" [ "$rcs" = " 125 125 125 125 125 125 125 125" ]
+expect "bad limits are refused without waiting for the slot (${dt}s)" [ "$dt" -le 4 ]
+expect "the command of a refused run never runs" [ ! -e "$T/bad.ran" ]
+expect "the refusal names the bad value" grep -q "SIMQ_TIME_LIMIT 'soon' is not a duration" "$T/bad.log"
+# The limit counts from the command's start: this run waits longer than its limit for H.
+"$SIMQ" run --device fake-q --time-limit 2s -- sh -c 'sleep 1; echo q-ran' >"$T/q.log" 2>&1
+rc=$?
+expect "time in the queue does not count toward the limit (exit $rc)" [ "$rc" -eq 0 ]
+expect "that run queued behind H" grep -q 'got slot 1 after [3-9]s' "$T/q.log"
+expect "its command ran to the end" grep -q '^q-ran$' "$T/q.log"
+wait "$hpid"
+
+export SIMQ_SLOTS=2
+# A command that ignores SIGTERM, as a hung test run may, is killed GRACE (30 s) after the
+# SIGTERM. It keeps one slot while the cases below use the other.
+t_stuck=$(date +%s)
+"$SIMQ" run --device fake-stuck --time-limit 1s -- \
+  sh -c 'trap "" TERM; sleep 60 & echo $! >"$0/left-stuck.pid"; wait' "$T" >"$T/stuck.log" 2>&1 &
+stuck=$!
+wait_file 10 "$T/left-stuck.pid" || not_ok "the stuck command started"
+# A command that sleeps past its limit, with a background child, ends at the SIGTERM.
+t0=$(date +%s)
+"$SIMQ" run --device fake-t --time-limit 2s -- sh -c 'sleep 60 & echo $! >"$0/left-limit.pid"; wait' "$T" \
+  >"$T/limit.log" 2>&1
+rc=$?
+dt=$(($(date +%s) - t0))
+expect "a command past its time limit exits 124 (got $rc)" [ "$rc" -eq 124 ]
+expect "it is stopped within the limit plus the grace period (${dt}s)" within 1 35 "$dt"
+expect "stderr names the limit and the command" grep -q 'ran past its time limit of 2s: sh -c' "$T/limit.log"
+expect "the background child it started is gone" gone "$(cat "$T/left-limit.pid")"
+expect "its slot is released" grep -q 'released slot' "$T/limit.log"
+expect "the last line says why simq exits 124" sh -c "tail -1 '$T/limit.log' | grep -q '^simq: exit 124: the command ran past'"
+"$SIMQ" status >"$T/limit-status.txt"
+expect "the stuck run holds the only busy slot" [ "$(grep -c '^  slot [0-9]: pid' "$T/limit-status.txt")" -eq 1 ]
+expect "status shows the stuck run stopping at its limit" \
+  sh -c "grep -q ': pid $stuck, stopping since' '$T/limit-status.txt' && grep -q '^    limit:   1s, reached: stopping the command$' '$T/limit-status.txt'"
+# A command that ends inside its limit keeps its own exit status.
+"$SIMQ" run --device fake-t --time-limit 30s -- sh -c 'exit 3' 2>"$T/inside.log"
+rc=$?
+expect "a command inside its limit keeps its exit status (3, got $rc)" [ "$rc" -eq 3 ]
+expect "and simq says nothing about the limit" sh -c "! grep -q 'time limit' '$T/inside.log'"
+# $SIMQ_TIME_LIMIT sets the limit, --time-limit wins over it, and 0 means none.
+SIMQ_TIME_LIMIT=1 "$SIMQ" run --device fake-t -- sleep 10 2>/dev/null
+rc=$?
+expect "SIMQ_TIME_LIMIT sets the limit (exit $rc)" [ "$rc" -eq 124 ]
+SIMQ_TIME_LIMIT=1 "$SIMQ" run --device fake-t --time-limit=0 -- sh -c 'touch "$0/none.started"; sleep 2.5' "$T" \
+  2>/dev/null &
+npid=$!
+wait_file 10 "$T/none.started"
+"$SIMQ" status >"$T/none-status.txt"
+wait "$npid"
+rc=$?
+expect "--time-limit 0 overrides SIMQ_TIME_LIMIT and sets no limit (exit $rc)" [ "$rc" -eq 0 ]
+expect "status shows no limit" grep -q '^    limit:   none$' "$T/none-status.txt"
+wait "$stuck"
+rc=$?
+dt=$(($(date +%s) - t_stuck))
+expect "a command that ignores SIGTERM exits 124 too (got $rc)" [ "$rc" -eq 124 ]
+expect "it is killed after the grace period (${dt}s, limit 1s + grace 30s)" within 30 40 "$dt"
+expect "simq says it kills it" grep -q 'still running 30s after SIGTERM; killing it' "$T/stuck.log"
+expect "what it started is gone" gone "$(cat "$T/left-stuck.pid")"
+expect "both slots are free afterwards" [ "$("$SIMQ" status | grep -c ': free$')" -eq 2 ]
+echo "--- the stuck run's output:"
+sed 's/^/    /' "$T/stuck.log"
 
 echo "queue: $pass passed, $failed failed"
 [ "$failed" -eq 0 ]
