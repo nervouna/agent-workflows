@@ -16,9 +16,9 @@ simq run --device <udid|name> [--time-limit <duration>] -- <command...>
 ```
 
 1. Waits for a free slot, printing a status line every minute with the holders (pid, device, cwd, command).
-2. Boots the device and waits until it is up (`simctl bootstatus -b`).
+2. Boots the device and waits until it is up (`simctl bootstatus -b`), for at most 5 minutes (Details).
 3. Runs the command with `$SIMQ_DEVICE` (the UDID) and `$SIMQ_SLOT` set, in a process group of its own. If the command is still running at its time limit, simq stops it (Time limit).
-4. Stops whatever the command left running in that group, shuts the device down, releases the slot, and exits with the command's status. It does this also after SIGINT, SIGTERM or SIGHUP.
+4. Stops whatever the command left running in that group, shuts the device down, releases the slot, and exits with the command's status. It does this also after SIGINT, SIGTERM or SIGHUP, and after a failed boot.
 
 ```
 simq run --device "$UDID" -- xcodebuild test -scheme Alfred -destination "id=$UDID"
@@ -31,7 +31,7 @@ simq run --device "$UDID" -- xcodebuild test -scheme Alfred -destination "id=$UD
 - Wrap the whole sequence when it needs the device more than once: `simq run --device X -- bash -c 'xcodebuild build-for-testing … && xcodebuild test-without-building …'`. A `simq run` inside another one for the same device runs directly instead of queueing again; one for a different device is refused, because it would wait on the slot its parent holds.
 - Scripts that run simulator tests call `simq run` themselves, or are run inside one as a whole.
 
-Exit status: the command's own; 124 when the command ran past its time limit; 128+N when simq was stopped by signal N before the command finished; 127 or 126 when the command is missing or not executable; 125 for simq's own errors (bad usage, a bad time limit, unknown device, device in use, boot failure).
+Exit status: the command's own; 124 when the command ran past its time limit; 128+N when simq was stopped by signal N before the command finished; 127 or 126 when the command is missing or not executable; 125 for simq's own errors (bad usage, a bad time limit, unknown device, device in use, a boot that failed or did not finish within 5 minutes, `simctl list` not answering within 60 s).
 
 ## Time limit
 
@@ -44,7 +44,7 @@ A hung test run would otherwise hold its slot, and keep everyone waiting on it a
 
 ## See the queue
 
-`simq status` lists each slot's holder (pid, phase, start time, session, device, cwd, command, time limit and the time left), the waiters in the order they will get slots, and the booted simulators no slot holds. A device that a simq run booted before it was killed with SIGKILL is marked as such. simq never shuts down or kills what it lists; it only reports.
+`simq status` lists each slot's holder (pid, phase, start time, session, device, cwd, command, time limit and the time left), the waiters in the order they will get slots, and the booted simulators no slot holds, with their state when it is not `Booted` (a device stuck `Shutting Down`). A device that a simq run booted is marked as such when the run was killed with SIGKILL before shutting it down, or when its shutdown failed or timed out; the mark goes once the device is seen shut down. simq never shuts down or kills what it lists; it only reports.
 
 ## The hook
 
@@ -61,4 +61,5 @@ It refuses Bash commands that run `xcodebuild test` / `test-without-building`, `
 - Slots are `flock(2)` locks on `${XDG_STATE_HOME:-~/.local/state}/simq/slot-<n>.lock`; the kernel drops a lock when its holder exits, even on SIGKILL. Waiters hold a lock on their ticket under `waiters/`, so a killed waiter leaves the queue as well.
 - Sessions take turns, so one session's queued runs cannot keep another's short run waiting behind them. A free slot goes to a waiter of the session that holds the fewest slots, then of the session that got a slot longest ago, then to that session's oldest run; a session alone in the queue gets every free slot. A session is `$SIMQ_SESSION` if set, else `$CLAUDE_CODE_SESSION_ID`, which Claude Code sets; a run without either counts as a session of its own. Agents that set neither can export `SIMQ_SESSION` per session. When each session last got a slot is kept as file times under `served/` for a day.
 - The command runs in a process group of its own. simq passes SIGINT, SIGTERM and SIGHUP on to the whole group, kills it on a second signal or 30 s after the first, and when the command exits gives what is left of the group 5 s after SIGTERM before SIGKILL. Processes that leave the group (`setsid`, daemons started through launchd) are not tracked. When simq's stdin is a terminal the command reads `/dev/null`, since outside the terminal's foreground group a read would stop it.
+- simq's own `simctl` calls have deadlines, so a wedged simulator or CoreSimulator service cannot hold a slot, and keep everyone waiting on it asleep, without end. The boot has 5 minutes from its start until the device is up: past that simq stops `simctl bootstatus`, says so, shuts the device down if it booted it, releases the slot and exits 125 without running the command. `simctl shutdown` has 2 minutes: past that simq says so, leaves the device as it is for `simq status` to list, and releases the slot all the same; the run keeps its command's exit status. `simctl list` (resolving `--device`, checking the device's state, `simq status`) has 60 s, then simq exits 125.
 - `SIMQ_SLOTS` sets the slot count (default 2). Every session must agree on it; set it in the environment the agents run in, not per command. `SIMQ_TIME_LIMIT` sets the default time limit for the runs started where it is set.
