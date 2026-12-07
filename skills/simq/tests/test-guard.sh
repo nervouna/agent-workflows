@@ -43,6 +43,7 @@ check block "bash -c 'xcodebuild test -scheme A'"
 check block "bash -lc \"cd ios; xcrun simctl boot $U\""
 check block "echo \"\$(xcrun simctl boot $U)\""
 check block "$SIMQ run --device $U -- xcodebuild build -scheme A && xcodebuild test -scheme A"
+check block "$SIMQ run --device $U --time-limit 45m -- xcodebuild build -scheme A && xcodebuild test -scheme A"
 check block "if true; then xcodebuild test -scheme A; fi"
 
 # Let through: builds, other simctl commands, wrapped runs, and text that only mentions them.
@@ -61,6 +62,8 @@ check allow "xcrun simctl create simq-test com.apple.CoreSimulator.SimDeviceType
 check allow "xcrun simctl install $U Alfred.app && xcrun simctl launch $U io.example.alfred"
 check allow "xcrun -f xcodebuild"
 check allow "$SIMQ run --device $U -- xcodebuild test -scheme A -destination id=$U"
+check allow "$SIMQ run --device $U --time-limit 45m -- xcodebuild test -scheme A -destination id=$U"
+check allow "$SIMQ run --time-limit=2h --device=$U -- xcodebuild test -scheme A -destination id=$U"
 check allow "$SIMQ status"
 check allow "cd ios && simq run --device $U -- bash -c 'xcodebuild build-for-testing -scheme A && xcodebuild test-without-building -scheme A'"
 check allow "simq run --device \"\$(cat .udid)\" -- xcodebuild test -scheme A 2>&1 | tail -50"

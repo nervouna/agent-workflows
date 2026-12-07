@@ -1,9 +1,10 @@
 #!/usr/bin/env python3
 """simq: a machine-wide queue that caps how many iOS simulators run tests at once.
 
-  simq run --device <udid|name> -- <command...>
+  simq run --device <udid|name> [--time-limit <duration>] -- <command...>
       Wait for a free slot, boot the device, run the command, shut the device down,
-      release the slot, and exit with the command's status.
+      release the slot, and exit with the command's status. A command still running at its
+      time limit (default 90m, counted from its start) is stopped, and simq exits 124.
   simq status
       List the slot holders, the waiters and the booted simulators no slot holds.
   simq guard
@@ -40,8 +41,10 @@ SIMQ = os.path.realpath(__file__)
 SIMQ_DISPLAY = os.environ.get("SIMQ_COMMAND") or '"%s"' % os.path.abspath(sys.argv[0])
 
 EXIT_SIMQ = 125  # simq's own failures, as `timeout` and `env` do
+EXIT_TIME_LIMIT = 124  # the command ran past its time limit, as `timeout` exits
 POLL = 1.0  # seconds between queue checks
 GRACE = 30  # seconds a signalled command gets to exit before SIGKILL
+TIME_LIMIT = 90 * 60  # seconds a command may run when neither --time-limit nor $SIMQ_TIME_LIMIT says
 LEFTOVER_GRACE = 5  # seconds what the command left running gets after SIGTERM, before SIGKILL
 SERVED_TTL = 86400  # seconds a session's last turn is remembered
 
@@ -262,13 +265,46 @@ def orphan_records():
 
 # --- display -------------------------------------------------------------------------
 
-def ago(t):
-    s = int(time.time() - t)
+def span(seconds):
+    s = int(seconds)
     if s < 60:
         return "%ds" % s
     if s < 3600:
         return "%dm" % (s // 60)
     return "%dh%02dm" % (s // 3600, s % 3600 // 60)
+
+
+def ago(t):
+    return span(time.time() - t)
+
+
+def duration_label(seconds):
+    """A time limit written out exactly: 1h30m, 45m, 1m30s, 2s, 0.5s."""
+    whole = int(seconds)
+    if whole != seconds or whole < 60:
+        return ("%.3f" % seconds).rstrip("0").rstrip(".") + "s"
+    parts = [(whole // 3600, "h"), (whole % 3600 // 60, "m"), (whole % 60, "s")]
+    return "".join("%d%s" % (n, unit) for n, unit in parts if n)
+
+
+def time_left(info):
+    """Seconds until the run's command reaches its time limit, while the command runs; else None."""
+    if info.get("deadline") and info.get("phase") in ("running", "stopping"):
+        return info["deadline"] - time.time()
+    return None
+
+
+def limit_label(info):
+    """A run's time limit for `simq status`, with the time left while its command runs; None for
+    a run started by a simq that had no limits."""
+    if "time_limit" not in info:
+        return None
+    if not info["time_limit"]:
+        return "none"
+    text, left = duration_label(info["time_limit"]), time_left(info)
+    if left is not None:
+        text += ", %s left" % span(left) if left > 0 else ", reached: stopping the command"
+    return text
 
 
 def clock(t):
@@ -298,9 +334,11 @@ def command_label(cmd, width=None):
 def describe(info, width=None):
     if not info:
         return "(holder starting)"
-    return "pid %d%s, %s since %s (%s), %s, %s: %s" % (
+    left = time_left(info)
+    return "pid %d%s, %s since %s (%s%s), %s, %s: %s" % (
         info["pid"], " (session %s)" % info["session"][:8] if info.get("session") else "",
         info.get("phase", "?"), clock(info["started"]), ago(info["started"]),
+        ", time limit in %s" % span(left) if left and left > 0 else "",
         device_label(info.get("device")), home(info.get("cwd", "?")), command_label(info.get("command"), width))
 
 
@@ -357,9 +395,10 @@ class Interrupted(Exception):
 class Run:
     """One `simq run`: the queue ticket, the slot it holds, the device and the command."""
 
-    def __init__(self, device, command):
+    def __init__(self, device, command, time_limit):
         self.device = device
         self.command = command
+        self.time_limit = time_limit  # seconds, 0 for none
         self.slot = None
         self.slot_fd = None
         self.ticket_fd = None
@@ -368,11 +407,13 @@ class Run:
         self.aux = None  # simctl bootstatus while booting
         self.signals = []
         self.signal_time = None
+        self.timed_out = False
         self.closing = False
+        # Readers from older simq versions ignore keys they do not know (time_limit, deadline).
         self.info = {"pid": os.getpid(), "session": session_id(),
                      "cwd": os.getcwd(), "device": device, "command": command,
                      "queued": time.time(), "started": time.time(), "phase": "waiting",
-                     "booted_by_simq": False}
+                     "booted_by_simq": False, "time_limit": time_limit}
 
     # Signals: while the command runs, pass them on to its process group and keep waiting for
     # it; before and after, unwind to the cleanup in main(). The group is the command's own, so
@@ -507,6 +548,8 @@ class Run:
 
     def run_command(self):
         self.info["phase"] = "running"
+        if self.time_limit:
+            self.info["deadline"] = time.time() + self.time_limit
         self.save()
         env = dict(os.environ, SIMQ_SLOT=str(self.slot), SIMQ_DEVICE=self.device["udid"])
         # A process group of its own, so that signals and the final cleanup reach whatever the
@@ -521,15 +564,42 @@ class Run:
         except PermissionError:
             say("command not executable: %s" % self.command[0])
             return 126
+        # The limit counts from here: the time spent queued and booting is not the command's.
+        deadline = time.monotonic() + self.time_limit if self.time_limit else None
         while True:
+            wait = 1.0
+            if deadline is not None and not self.timed_out:
+                wait = min(wait, max(deadline - time.monotonic(), 0.01))
             try:
-                rc = self.child.wait(timeout=1)
+                rc = self.child.wait(timeout=wait)
                 break
             except subprocess.TimeoutExpired:
-                if self.signal_time is not None and time.monotonic() - self.signal_time > GRACE:
-                    say("the command is still running %ds after the signal; killing it" % GRACE)
+                now = time.monotonic()
+                # A signal that came first keeps its own exit status and grace period.
+                if deadline is not None and now >= deadline and not self.timed_out and not self.signals:
+                    self.stop_at_time_limit()
+                elif self.signal_time is not None and now - self.signal_time > GRACE:
+                    say("the command is still running %ds after %s; killing it"
+                        % (GRACE, "SIGTERM" if self.timed_out else "the signal"))
                     self.signal_group(signal.SIGKILL)
+        if self.timed_out:
+            return EXIT_TIME_LIMIT
         return 128 - rc if rc < 0 else rc
+
+    def time_limit_message(self):
+        return "the command ran past its time limit of %s: %s" % (
+            duration_label(self.time_limit), command_label(self.command, 200))
+
+    def stop_at_time_limit(self):
+        """The command is still running at its time limit: SIGTERM its group; the wait loop sends
+        SIGKILL GRACE seconds later, as after a signal."""
+        self.timed_out = True
+        self.signal_time = time.monotonic()
+        say(self.time_limit_message())
+        say("stopping it: SIGTERM, then SIGKILL after %ds" % GRACE)
+        self.info["phase"] = "stopping"
+        self.save()
+        self.signal_group(signal.SIGTERM)
 
     def stop_leftovers(self):
         """Stop what is left of the command's process group, before its device and slot go."""
@@ -603,35 +673,69 @@ def nested_run(device, command):
         return 127
 
 
+NUMBER = r"(?:\d+(?:\.\d*)?|\.\d+)"
+DURATION = re.compile(r"(?:%s[smh])+|%s" % (NUMBER, NUMBER))
+DURATION_UNITS = {"": 1, "s": 1, "m": 60, "h": 3600}
+
+
+def parse_duration(text):
+    """Seconds in a duration such as 45m, 2h, 1h30m or 900 (a bare number is seconds), or None."""
+    text = text.strip()
+    if not DURATION.fullmatch(text):
+        return None
+    return sum(float(n) * DURATION_UNITS[unit] for n, unit in re.findall(r"(%s)([smh]?)" % NUMBER, text))
+
+
+def run_time_limit(flag):
+    """The run's time limit in seconds, 0 for none: --time-limit, else a non-empty
+    $SIMQ_TIME_LIMIT, else TIME_LIMIT. Only an explicit zero turns the limit off."""
+    env = os.environ.get("SIMQ_TIME_LIMIT", "")
+    source, text = ("--time-limit", flag) if flag is not None else ("SIMQ_TIME_LIMIT", env)
+    if flag is None and not env.strip():
+        return TIME_LIMIT
+    seconds = parse_duration(text)
+    if seconds is None:
+        fail("%s %r is not a duration: give a number with s, m or h (45m, 2h, 90s; no unit means seconds), "
+             "or 0 for no limit" % (source, text))
+    return seconds
+
+
 def cmd_run(args):
-    device_spec, command = None, None
+    opts = {"--device": None, "--time-limit": None}
+    command = None
     i = 0
     while i < len(args):
         a = args[i]
         if a == "--":
             command = args[i + 1:]
             break
-        if a == "--device" and i + 1 < len(args):
-            device_spec = args[i + 1]
-            i += 2
-        elif a.startswith("--device="):
-            device_spec = a.split("=", 1)[1]
+        name, eq, value = a.partition("=")
+        if name in opts:
+            if not eq:
+                if i + 1 >= len(args):
+                    fail("%s needs a value\n%s" % (name, USAGE))
+                i += 1
+                value = args[i]
+            opts[name] = value
             i += 1
         elif a.startswith("-"):
             fail("unknown option %s\n%s" % (a, USAGE))
         else:
             command = args[i:]
             break
+    device_spec = opts["--device"]
     if not device_spec or not command:
         fail("run needs --device and a command\n" + USAGE)
+    time_limit = run_time_limit(opts["--time-limit"])
 
     os.makedirs(STATE_DIR, exist_ok=True)
     device = resolve_device(device_spec)
+    # Inside another run the parent's time limit covers the command.
     rc = nested_run(device, command)
     if rc is not None:
         return 128 - rc if rc < 0 else rc
 
-    run = Run(device, command)
+    run = Run(device, command, time_limit)
     for s in (signal.SIGINT, signal.SIGTERM, signal.SIGHUP):
         signal.signal(s, run.on_signal)
     rc = EXIT_SIMQ
@@ -649,6 +753,10 @@ def cmd_run(args):
     finally:
         run.closing = True
         run.cleanup()
+    if run.timed_out and rc == EXIT_TIME_LIMIT:
+        # Last, for callers that keep only the tail of the output.
+        say("exit %d: %s. A run that needs longer passes --time-limit or sets $SIMQ_TIME_LIMIT."
+            % (EXIT_TIME_LIMIT, run.time_limit_message()))
     return rc
 
 
@@ -672,6 +780,8 @@ def cmd_status(args):
             print("    device:  %s" % device_label(info.get("device")))
             print("    cwd:     %s" % info.get("cwd", "?"))
             print("    command: %s" % command_label(info.get("command")))
+            if limit_label(info):
+                print("    limit:   %s" % limit_label(info))
     waiters = serving_order(live_waiters(), held)
     print("waiting (%d):" % len(waiters))
     for n, (_, info) in enumerate(waiters, 1):
@@ -683,6 +793,8 @@ def cmd_status(args):
         print("    device:  %s" % device_label(info.get("device")))
         print("    cwd:     %s" % info.get("cwd", "?"))
         print("    command: %s" % command_label(info.get("command")))
+        if limit_label(info):
+            print("    limit:   %s" % limit_label(info))
     if FAKE:
         print("booted simulators no slot holds: not checked (SIMQ_FAKE_DEVICE=1)")
         return 0
@@ -979,7 +1091,8 @@ GUARD_MESSAGE = """simq: refused `{hit}` outside `simq run`. On this Mac, simula
 - simq boots the device before the command and shuts it down after, so leave out `simctl boot` / `bootstatus -b`, and point xcodebuild at the same device: -destination 'id=<udid>' (the command also gets it as $SIMQ_DEVICE).
 - Pick one existing simulator for your session (`xcrun simctl list devices available`) and reuse it for every run. Don't create new ones: a new simulator boots slower, loads the machine for minutes with its first-boot setup, and stays on disk afterwards.
 - Run it with run_in_background: true and wait for the completion notice: waiting for a slot can take longer than the Bash tool's 10-minute limit. Don't poll.
-- `{simq} status` shows who holds the slots and who is waiting."""
+- simq stops the command %s after it starts and exits 124. A run that needs longer passes `--time-limit <n>[s|m|h]` before `--`.
+- `{simq} status` shows who holds the slots and who is waiting.""" % duration_label(TIME_LIMIT)
 
 
 def cmd_guard(args):
@@ -996,12 +1109,14 @@ def cmd_guard(args):
 
 
 USAGE = """usage:
-  simq run --device <udid|name> -- <command...>
+  simq run --device <udid|name> [--time-limit <n>[s|m|h]] -- <command...>
   simq status
   simq guard          PreToolUse hook body: hook JSON on stdin
+--time-limit: how long the command may run once started (no unit: seconds; 0: no limit), else
+  SIMQ_TIME_LIMIT, else %s; past it simq stops the command and exits 124
 environment: SIMQ_SLOTS (default 2), SIMQ_STATUS_INTERVAL (seconds, default 60), SIMQ_FAKE_DEVICE=1 (tests),
   SIMQ_SESSION, else CLAUDE_CODE_SESSION_ID (set by Claude Code): runs take turns per session,
-  SIMQ_COMMAND (how the guard's refusal message writes the simq command)"""
+  SIMQ_COMMAND (how the guard's refusal message writes the simq command)""" % duration_label(TIME_LIMIT)
 
 
 def main(argv):
