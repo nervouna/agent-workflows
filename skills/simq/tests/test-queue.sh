@@ -207,21 +207,22 @@ wait "$dpid"
 
 echo "== time limit"
 export SIMQ_SLOTS=1
-"$SIMQ" run --device fake-h -- sh -c 'touch "$0/h.started"; sleep 4' "$T" >"$T/h.log" 2>&1 &
+"$SIMQ" run --device fake-h -- sh -c 'touch "$0/h.started"; sleep 6' "$T" >"$T/h.log" 2>&1 &
 hpid=$!
 wait_file 10 "$T/h.started" || not_ok "holder H started"
 # While H holds the only slot, a bad limit is refused at once, before the run queues.
 t0=$(date +%s)
 rcs=""
-for bad in 5x -1 nan 1e3 "1h 30m" ""; do
+# The last one has 400 digits, too many for a float.
+for bad in 5x -1 nan 1e3 "1h 30m" "" "$(printf '9%.0s' $(seq 400))"; do
   "$SIMQ" run --device fake-bad --time-limit "$bad" -- touch "$T/bad.ran" 2>>"$T/bad.log"
   rcs="$rcs $?"
 done
 SIMQ_TIME_LIMIT=soon "$SIMQ" run --device fake-bad -- touch "$T/bad.ran" 2>>"$T/bad.log"
 rcs="$rcs $?"
 dt=$(($(date +%s) - t0))
-expect "bad limits exit 125 (got$rcs)" [ "$rcs" = " 125 125 125 125 125 125 125" ]
-expect "bad limits are refused without waiting for the slot (${dt}s)" [ "$dt" -le 2 ]
+expect "bad limits exit 125 (got$rcs)" [ "$rcs" = " 125 125 125 125 125 125 125 125" ]
+expect "bad limits are refused without waiting for the slot (${dt}s)" [ "$dt" -le 4 ]
 expect "the command of a refused run never runs" [ ! -e "$T/bad.ran" ]
 expect "the refusal names the bad value" grep -q "SIMQ_TIME_LIMIT 'soon' is not a duration" "$T/bad.log"
 # The limit counts from the command's start: this run waits longer than its limit for H.

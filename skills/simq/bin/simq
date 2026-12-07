@@ -23,6 +23,7 @@ Compatible with Python 3.9 (macOS /usr/bin/python3).
 import errno
 import fcntl
 import json
+import math
 import os
 import re
 import shlex
@@ -568,7 +569,7 @@ class Run:
         deadline = time.monotonic() + self.time_limit if self.time_limit else None
         while True:
             wait = 1.0
-            if deadline is not None and not self.timed_out:
+            if deadline is not None and not self.timed_out and not self.signals:
                 wait = min(wait, max(deadline - time.monotonic(), 0.01))
             try:
                 rc = self.child.wait(timeout=wait)
@@ -683,7 +684,8 @@ def parse_duration(text):
     text = text.strip()
     if not DURATION.fullmatch(text):
         return None
-    return sum(float(n) * DURATION_UNITS[unit] for n, unit in re.findall(r"(%s)([smh]?)" % NUMBER, text))
+    seconds = sum(float(n) * DURATION_UNITS[unit] for n, unit in re.findall(r"(%s)([smh]?)" % NUMBER, text))
+    return seconds if math.isfinite(seconds) else None  # hundreds of digits overflow to inf
 
 
 def run_time_limit(flag):
@@ -1091,7 +1093,7 @@ GUARD_MESSAGE = """simq: refused `{hit}` outside `simq run`. On this Mac, simula
 - simq boots the device before the command and shuts it down after, so leave out `simctl boot` / `bootstatus -b`, and point xcodebuild at the same device: -destination 'id=<udid>' (the command also gets it as $SIMQ_DEVICE).
 - Pick one existing simulator for your session (`xcrun simctl list devices available`) and reuse it for every run. Don't create new ones: a new simulator boots slower, loads the machine for minutes with its first-boot setup, and stays on disk afterwards.
 - Run it with run_in_background: true and wait for the completion notice: waiting for a slot can take longer than the Bash tool's 10-minute limit. Don't poll.
-- simq stops the command %s after it starts and exits 124. A run that needs longer passes `--time-limit <n>[s|m|h]` before `--`.
+- By default simq stops the command %s after it starts and exits 124. A run that needs longer passes `--time-limit <n>[s|m|h]` before `--`.
 - `{simq} status` shows who holds the slots and who is waiting.""" % duration_label(TIME_LIMIT)
 
 
