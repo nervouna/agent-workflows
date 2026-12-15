@@ -31,6 +31,7 @@ import signal
 import subprocess
 import sys
 import time
+from pathlib import Path
 
 STATE_DIR = os.path.join(os.environ.get("XDG_STATE_HOME") or os.path.expanduser("~/.local/state"), "simq")
 WAITERS_DIR = os.path.join(STATE_DIR, "waiters")
@@ -411,6 +412,51 @@ def resolve_device(spec):
     return {"udid": d["udid"], "name": d["name"], "runtime": d["runtime"]}
 
 
+def restore_clock_identifiers(device):
+    if device["runtime"] != "iOS 27.0":
+        return
+    udid = device["udid"]
+    root = Path.home() / "Library/Developer/CoreSimulator/Devices" / udid
+    store = root / "data/Library/Application Support/PRBPosterExtensionDataStore/61/Extensions"
+    configs = store / "com.apple.ClockPoster.ClockPosterExtension/configurations"
+    if not configs.is_dir() or configs.resolve() != configs:
+        return
+    styles = {"analog", "digital", "play", "solar", "world"}
+    folders = list(configs.iterdir())
+    if len(folders) != len(styles):
+        return
+    current = {}
+    missing = {}
+    for folder in folders:
+        if folder.is_symlink() or not folder.is_dir() or not re.fullmatch(r"[A-F0-9-]{36}", folder.name):
+            return
+        path = folder / "com.apple.posterkit.provider.descriptor.identifier"
+        if path.is_symlink():
+            return
+        try:
+            current[folder.name] = path.read_text()
+        except FileNotFoundError:
+            missing[folder.name] = path
+    record = Path(STATE_DIR) / ("clock-61-%s.json" % udid)
+    saved = read_json(record)
+    if not missing:
+        if set(current.values()) == styles and current != saved:
+            write_json(record, current)
+        return
+    if not isinstance(saved, dict) or set(saved) != current.keys() | missing.keys():
+        return
+    if not all(isinstance(value, str) for value in saved.values()) or set(saved.values()) != styles:
+        return
+    if any(saved[key] != value for key, value in current.items()):
+        return
+    if device_state(udid) != "Shutdown":
+        fail("device state changed before clock repair; leaving it alone")
+    for key, path in missing.items():
+        with path.open("x") as f:
+            f.write(saved[key])
+    say("restored %d missing StandBy clock identifiers for %s" % (len(missing), udid))
+
+
 def device_state(udid):
     for d in list_devices():
         if d["udid"] == udid:
@@ -564,6 +610,10 @@ class Run:
                 time.sleep(2)
                 state = device_state(udid)
         if state == "Shutdown":
+            try:
+                restore_clock_identifiers(self.device)
+            except (OSError, UnicodeError) as e:
+                say("could not check StandBy clock identifiers: %s" % e)
             self.info["booted_by_simq"] = True
             self.save()
             say("booting %s" % device_label(self.device))
