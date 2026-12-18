@@ -568,9 +568,21 @@ def cmd_merge(args, repo):
         if args.dry_run:
             result.update({"merged": False, "dryRun": True})
             return with_cleanup()
+        def already_merged():
+            if repo.pr(args.pr, "state")["state"] == "MERGED":
+                return True
+            require_gates()
+            return False
+
+        def require_gates():
+            gates = check_gates(repo, args.pr, sha)
+            if not gates["gatesPassed"]:
+                raise OrchError(f'Merge blocked: {gates["outcome"]} (CI: {gates["ci"]}, Codex: {gates["codex"]})')
+
+        require_gates()
         merge = gh(["pr", "merge", str(args.pr), "--repo", repo.selector, f"--{method}",
                     "--match-head-commit", sha], repo.cwd, LONG_TIMEOUT, check=False,
-                   settled=lambda: repo.pr(args.pr, "state")["state"] == "MERGED")
+                   settled=already_merged)
         confirmed = None
         for _ in range(5):
             confirmed = repo.pr(args.pr, "state,headRefOid,mergeCommit")
@@ -1026,7 +1038,10 @@ def ci_status(checks, elapsed, grace):
         return "failed"
     if not checks:
         return "none" if elapsed >= grace else "pending"
-    return "passed" if all(c.get("bucket") in ("pass", "skipping") for c in checks) else "pending"
+    buckets = {c.get("bucket") for c in checks}
+    if not buckets <= {"pass", "skipping"}:
+        return "pending"
+    return "passed" if "pass" in buckets else "skipped"
 
 
 def gate_outcome(ci, codex):
@@ -1035,10 +1050,10 @@ def gate_outcome(ci, codex):
     if "pending" in (ci, codex):
         return {"settled": False, "gatesPassed": False, "outcome": "pending"}
     ok = ("passed", "skipped")
-    if ci in ok and codex in ok:
+    if ci == "passed" and codex in ok:
         return {"settled": True, "gatesPassed": True, "outcome": "gates passed"}
     reasons = []
-    if ci not in ok:
+    if ci != "passed":
         reasons.append("no CI checks reported" if ci == "none" else f"CI {ci}")
     if codex not in ok:
         reasons.append("Codex findings" if codex == "findings" else f"Codex {codex}")
@@ -1054,38 +1069,197 @@ def read_checks(repo, pr):
     raise OrchError(f"Could not read CI checks: {result.stderr.strip()[-500:]}")
 
 
+REVIEW_QUERY = """
+query($owner:String!, $name:String!, $pr:Int!, $endCursor:String) {
+  repository(owner:$owner, name:$name) {
+    policy: object(expression:"HEAD:.orchestrate.json") { ... on Blob { text } }
+    pullRequest(number:$pr) {
+      reviewThreads(first:100, after:$endCursor) {
+        pageInfo { hasNextPage endCursor }
+        nodes {
+          id isResolved
+          last: comments(last:1) { nodes { body viewerDidAuthor authorAssociation } }
+          comments(first:1) {
+            totalCount
+            nodes {
+              author { login __typename }
+              body url path originalLine
+              originalCommit { oid }
+              pullRequestReview { id submittedAt }
+            }
+          }
+        }
+      }
+    }
+  }
+}
+"""
+
+
+def review_threads(repo, number):
+    owner, name = repo.name.split("/")
+    pages = gh_json(["api", "graphql", "--hostname", repo.host, "--paginate", "--slurp",
+                     "-f", f"query={REVIEW_QUERY}", "-f", f"owner={owner}", "-f", f"name={name}",
+                     "-F", f"pr={number}"], repo.cwd)
+    threads = []
+    enabled = None
+    for page in pages or []:
+        if page.get("errors"):
+            raise OrchError("Cannot read review threads")
+        data = page["data"]["repository"]
+        policy = data["policy"]
+        if policy is not None and not isinstance(policy.get("text"), str):
+            raise OrchError("Cannot read .orchestrate.json on the default branch")
+        config = json.loads(policy["text"]) if policy is not None else {}
+        if not isinstance(config, dict) or not isinstance(config.get("codexReview", True), bool):
+            raise OrchError(".orchestrate.json: codexReview must be a boolean")
+        current = config.get("codexReview", True)
+        if enabled is not None and current != enabled:
+            raise OrchError("Review policy changed during pagination")
+        enabled = current
+        connection = data["pullRequest"]["reviewThreads"]
+        for thread in connection["nodes"]:
+            comments = thread["comments"]
+            root = comments["nodes"][0]
+            author = root["author"] or {}
+            if author.get("__typename") != "Bot":
+                continue
+            login = author.get("login")
+            if login not in (CODEX_BOT, CODEX_BOT.removesuffix("[bot]")):
+                continue
+            thread["root"] = root
+            thread["answered"] = comments["totalCount"] > 1
+            threads.append(thread)
+    if enabled is None or connection["pageInfo"]["hasNextPage"]:
+        raise OrchError("Incomplete review thread history")
+    return enabled, threads
+
+
+def tracked_issue(repo, reply):
+    prefix = re.escape(f"https://{repo.selector}/issues/")
+    match = re.search(prefix + r"(\d+)\b", reply, re.I)
+    if not match:
+        return False
+    issue = repo.api(f"issues/{match.group(1)}")
+    return bool(issue and "pull_request" not in issue)
+
+
+def thread_handled(repo, thread, level, second):
+    if not thread["isResolved"] or not thread["answered"]:
+        return False
+    reply = thread["last"]["nodes"][0]
+    if second and level == "P2":
+        return tracked_issue(repo, reply["body"])
+    if second or level not in ("P0", "P1", "P2"):
+        trusted = reply["viewerDidAuthor"] or reply["authorAssociation"] in ("OWNER", "MEMBER", "COLLABORATOR")
+        return trusted and bool(re.match(r"Human decision:\s*\S", reply["body"].strip(), re.I))
+    return True
+
+
+def review_history(repo, threads, requests, sha):
+    reviews = {}
+    for thread in threads:
+        root = thread["root"]
+        review = root["pullRequestReview"]
+        if not review or not review["submittedAt"] or not root["originalCommit"]:
+            raise OrchError("Incomplete Codex review history")
+        reviews[review["id"]] = parse_time(review["submittedAt"])
+    rounds = max(1 + len(requests), len(reviews))
+    second_start = parse_time(requests[0]["created_at"]) if requests else None
+    if len(reviews) >= 2:
+        second_start = sorted(reviews.values())[1]
+    current = False
+    findings = []
+    for thread in threads:
+        root = thread["root"]
+        if root["originalCommit"]["oid"] == sha:
+            current = True
+        title = root["body"].strip().split("\n", 1)[0]
+        severity = re.search(r"\bP[0-4](?=\b|[-_])", title, re.I)
+        level = severity.group().upper() if severity else "unrated"
+        submitted = reviews[root["pullRequestReview"]["id"]]
+        second = second_start is not None and submitted >= second_start
+        if thread_handled(repo, thread, level, second):
+            continue
+        findings.append({"thread": thread["id"], "url": root["url"], "path": root["path"],
+                         "line": root["originalLine"], "severity": level,
+                         "excerpt": title[:180], "resolved": thread["isResolved"], "answered": thread["answered"]})
+    return current, {"reviewRound": rounds, "findings": findings}
+
+
+def codex_gate(repo, number, sha, request):
+    enabled, threads = review_threads(repo, number)
+    if not enabled and not threads:
+        if request:
+            raise OrchError("Codex review is disabled")
+        return {"codex": "skipped", "reviewRound": 0, "findings": []}
+    comments = repo.api(f"issues/{number}/comments", paginate=True)
+    requests = [c for c in comments if re.match(r"^@codex\s+review\b", (c.get("body") or "").strip(), re.I)]
+    current, result = review_history(repo, threads, requests, sha)
+    findings = result["findings"]
+    if result["reviewRound"] > 2:
+        return dict(result, codex="round limit exceeded")
+    if findings:
+        if request:
+            raise OrchError("Reply to and resolve all Codex threads before requesting another review")
+        if any(f["severity"] not in ("P0", "P1", "P2") for f in findings):
+            return dict(result, codex="human decision required")
+        if result["reviewRound"] == 2 and any(f["severity"] != "P2" for f in findings):
+            return dict(result, codex="human decision required")
+        return dict(result, codex="findings")
+    if not enabled:
+        if request:
+            raise OrchError("Codex review is disabled")
+        return dict(result, codex="skipped")
+    if threads and not current and not requests and result["reviewRound"] == 2:
+        return dict(result, codex="human decision required")
+    if threads and not current and not requests:
+        if not request:
+            return dict(result, codex="second review required")
+        full_sha(sha, repo.pr(number, "headRefOid")["headRefOid"])
+        run(["gh", "pr", "comment", str(number), "--repo", repo.selector, "--body", "@codex review"], repo.cwd)
+        return dict(result, reviewRound=2, codex="pending")
+    if request and not requests:
+        raise OrchError("Only request round two after fixing first-round findings on a new head")
+    commit = repo.api(f"commits/{sha}")
+    since = parse_time(commit["commit"]["committer"]["date"]).timestamp()
+    if requests:
+        since = max(since, parse_time(requests[0]["created_at"]).timestamp())
+    reactions = repo.api(f"issues/{number}/reactions", paginate=True)
+    review = parse_codex_review(comments, [], reactions, sha, since)
+    status = review["status"]
+    if current and status != "failed":
+        if status == "findings":
+            status = "passed"
+        if status == "pending" and not any(
+            (c.get("user") or {}).get("login") == CODEX_BOT and "codex-review-state:v1" in c.get("body", "")
+            for c in comments
+        ):
+            status = "passed"
+    return dict(result, codex=status)
+
+
+def check_gates(repo, number, sha, elapsed=0, grace=0, request=False):
+    checks = read_checks(repo, number)
+    result = codex_gate(repo, number, sha, request)
+    result.update(pr=number, sha=sha, ci=ci_status(checks, elapsed, grace))
+    result["failedChecks"] = [c for c in checks if c.get("bucket") in ("fail", "cancel")]
+    result["ciFailing"] = [c["name"] for c in result["failedChecks"]]
+    if repo.pr(number, "headRefOid")["headRefOid"].lower() != sha:
+        return dict(result, settled=True, gatesPassed=False, outcome="head changed; check the new head")
+    result.update(gate_outcome(result["ci"], result["codex"]))
+    return result
+
+
 def cmd_gates(args, repo):
     started = time.time()
     head = repo.pr(args.pr, "headRefOid")["headRefOid"].lower()
     sha = full_sha(args.sha, head) if args.sha else head
-    reaction_since = started
-    if not args.no_codex:
-        try:
-            commit = repo.api(f"commits/{sha}") or {}
-            reaction_since = parse_time(commit["commit"]["committer"]["date"]).timestamp()
-        except (OrchError, KeyError, TypeError, ValueError):
-            pass
     deadline = started + max(0, args.wait)
+    request = args.request_review
     while True:
-        result = {"pr": args.pr, "sha": sha}
-        if args.no_ci:
-            result["ci"] = "skipped"
-        else:
-            checks = read_checks(repo, args.pr)
-            result["ci"] = ci_status(checks, time.time() - started, args.no_checks_grace)
-            result["ciFailing"] = [c["name"] for c in checks if c.get("bucket") in ("fail", "cancel")]
-        if args.no_codex:
-            result["codex"], result["findings"] = "skipped", []
-        else:
-            comments = repo.api(f"issues/{args.pr}/comments", paginate=True)
-            inline = repo.api(f"pulls/{args.pr}/comments", paginate=True)
-            reactions = repo.api(f"issues/{args.pr}/reactions", paginate=True)
-            review = parse_codex_review(comments, inline, reactions, sha, reaction_since)
-            result["codex"], result["findings"] = review["status"], review["findings"]
-        if repo.pr(args.pr, "headRefOid")["headRefOid"].lower() != sha:
-            result.update({"settled": True, "gatesPassed": False, "outcome": "head changed; check the new head"})
-            return result
-        result.update(gate_outcome(result["ci"], result["codex"]))
+        result = check_gates(repo, args.pr, sha, time.time() - started, args.no_checks_grace, request)
+        request = False
         if result["settled"] or time.time() >= deadline:
             return result
         time.sleep(min(args.interval, max(1, deadline - time.time())))
@@ -1295,8 +1469,7 @@ def build_parser():
     p = sub.add_parser("gates", help="CI and Codex review status for the PR head.")
     p.add_argument("--pr", type=int, required=True)
     p.add_argument("--sha", help="Expected head. Default: the current head.")
-    p.add_argument("--no-ci", action="store_true", help="The repository has no CI; the gate counts as passed.")
-    p.add_argument("--no-codex", action="store_true", help="The repository does not use Codex review.")
+    p.add_argument("--request-review", action="store_true", help="Request round two once after fixing round one.")
     p.add_argument("--wait", type=int, default=0, help="Keep checking for up to this many seconds until the gates settle.")
     p.add_argument("--interval", type=int, default=15)
     p.add_argument("--no-checks-grace", type=int, default=90, help="Seconds zero CI checks count as not registered yet (from the start of this command).")

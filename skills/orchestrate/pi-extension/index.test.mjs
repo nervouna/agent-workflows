@@ -178,9 +178,9 @@ test("an open PR without a gates-passed head or an explicit SHA is not merged; a
 	assert.equal(resolveExpectedHeadSha(live, undefined, { required: false }), live);
 });
 
-test("only passed or skipped gates pass a head; findings, missing CI and failures do not", () => {
+test("only passing CI and passed or exempt Codex review pass a head; findings, missing CI and failures do not", () => {
 	assert.deepEqual(gateOutcome("passed", "passed"), { settled: true, gatesPassed: true, outcome: "gates passed" });
-	assert.equal(gateOutcome("skipped", "passed").gatesPassed, true);
+	assert.equal(gateOutcome("skipped", "passed").gatesPassed, false);
 	assert.equal(gateOutcome("passed", "skipped").gatesPassed, true);
 	const findings = gateOutcome("passed", "findings");
 	assert.equal(findings.settled, true);

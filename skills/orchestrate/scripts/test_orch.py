@@ -73,7 +73,7 @@ if cmd == ["pr", "edit"]:
         pr["baseRefName"] = flag("--base")
     save(); sys.exit(0)
 if cmd in (["pr", "comment"], ["issue", "comment"]):
-    state["comments"].setdefault(args[2], []).append({"body": read(flag("--body-file")), "user": {"login": "me"}})
+    state["comments"].setdefault(args[2], []).append({"body": flag("--body") or read(flag("--body-file")), "user": {"login": "me"}, "created_at": "2026-12-01T00:00:00Z"})
     if state.get("reset_after_comment"):
         # The comment lands, the answer is lost.
         state["reset_after_comment"] = False; save()
@@ -102,6 +102,14 @@ if cmd == ["pr", "checks"]:
     if not checks:
         fail("no checks reported on the 'x' branch")
     out(checks)
+if args[0] == "api" and "repos/owner/repo/issues/42" in args:
+    out({"number": 42})
+if cmd == ["api", "graphql"]:
+    pages = state.get("pages", [[]])
+    policy = {"text": json.dumps(state["policy"])} if "policy" in state else None
+    out([{"data": {"repository": {"policy": policy, "pullRequest": {"reviewThreads": {
+        "nodes": nodes, "pageInfo": {"hasNextPage": i < len(pages) - 1}
+    }}}}} for i, nodes in enumerate(pages)])
 if args[0] == "api":
     endpoint = [a for a in args if a.startswith("repos/")][0].split("?")[0]
     if "-X" in args and flag("-X") == "DELETE":
@@ -212,6 +220,8 @@ class Sandbox:
 
     def pr(self, number, head, branch, base="main", body="", merged_at=None):
         state = self.state()
+        state["checks"][str(number)] = [{"bucket": "pass", "name": "tests"}]
+        state["policy"] = {"codexReview": False}
         state["prs"][str(number)] = {
             "number": number, "state": "MERGED" if merged_at else "OPEN", "headRefOid": head, "headRefName": branch,
             "baseRefName": base, "isCrossRepository": False, "body": body, "mergedAt": merged_at, "mergeCommit": None,
@@ -806,25 +816,86 @@ class WorktreeAndSyncTest(SandboxTest):
 
 
 class GatesTest(SandboxTest):
+    def thread(self, sha, severity="P1", resolved=False, answered=False):
+        root = {"author": {"__typename": "Bot", "login": orch.CODEX_BOT.removesuffix("[bot]")}, "originalCommit": {"oid": sha},
+                "path": "x.py", "originalLine": 3, "url": "url", "body": f"**{severity} Badge  Handle empty input**",
+                "createdAt": "2026-12-02T00:00:00Z", "pullRequestReview": {"id": sha, "submittedAt": "2026-12-02T00:00:00Z"}}
+        return {"id": "thread", "last": {"nodes": [{"body": "ack"}]}, "isResolved": resolved, "comments": {"totalCount": 1 + answered, "nodes": [root]}}
+
+    def test_rounds_and_merge_guards(self):
+        head = "f" * 40
+        self.box.pr(60, head, "60-x")
+        def gates(*args):
+            return self.box.orch("gates", "--pr", "60", *args)
+
+        def blocked():
+            result = self.box.orch("merge", "--pr", "60", "--sha", head)
+            self.assertIn("Merge blocked", result["error"])
+            self.assertNotIn("merged_with", self.box.state())
+
+        self.box.update(policy={"codexReview": True})
+        blocked()
+        old = self.thread("a" * 40, resolved=True)
+        self.box.update(pages=[[], [old]])
+        blocked()
+        self.assertEqual(gates("--request-review")["_exit"], 1)
+        old["comments"]["totalCount"] = 2
+        old["comments"]["nodes"][0]["pullRequestReview"]["submittedAt"] = "2026-11-30T01:00:00Z"
+        self.box.update(pages=[[old]])
+        self.assertEqual(gates()["codex"], "second review required")
+        self.assertEqual(gates("--request-review")["reviewRound"], 2)
+        self.assertEqual(gates("--request-review")["codex"], "pending")
+        self.assertEqual(len(self.box.state()["comments"]["60"]), 1)
+        for severity in ("P0", "P1", "unknown"):
+            self.box.update(pages=[[old], [self.thread(head, "P2"), self.thread(head, severity)]])
+            self.assertEqual(gates()["codex"], "human decision required")
+        blocked()
+        critical = self.thread(head, "P1", True, True)
+        reply = {"body": "ack", "viewerDidAuthor": True}
+        critical["last"]["nodes"] = [reply]
+        self.box.update(pages=[[old, critical]])
+        blocked()
+        reply["body"] = "Human decision: accept this risk"
+        self.box.update(pages=[[old, critical]])
+        self.assertTrue(gates()["gatesPassed"])
+        self.box.update(pages=[[old, self.thread(head, "P2")]])
+        self.assertEqual(gates()["codex"], "findings")
+        blocked()
+        p2 = self.thread(head, "P2", True, True)
+        self.box.update(pages=[[old, p2]])
+        blocked()
+        p2["last"]["nodes"][0]["body"] = "Tracked in https://github.com/owner/repo/issues/42"
+        self.box.update(pages=[[old, p2]])
+        self.assertTrue(gates()["gatesPassed"])
+
+    def test_no_ci_bypass(self):
+        head = "a" * 40
+        self.box.pr(60, head, "60-x")
+        for bucket in ("fail", "skipping", "pending", "cancel", None):
+            checks = [{"bucket": bucket, "name": "test"}] if bucket else []
+            self.box.update(checks={"60": checks})
+            result = self.box.orch("merge", "--pr", "60", "--sha", head)
+            self.assertIn("Merge blocked", result["error"])
+        self.assertNotIn("merged_with", self.box.state())
+
     def test_gate_outcomes(self):
         head = "f" * 40
         self.box.pr(60, head, "60-x")
-        none = self.box.orch("gates", "--pr", "60", "--no-codex", "--no-checks-grace", "0")
+        self.box.update(checks={})
+        none = self.box.orch("gates", "--pr", "60", "--no-checks-grace", "0")
         self.assertEqual((none["ci"], none["gatesPassed"]), ("none", False))
         self.assertIn("no CI checks reported", none["outcome"])
 
-        pending = self.box.orch("gates", "--pr", "60", "--no-codex")
+        pending = self.box.orch("gates", "--pr", "60")
         self.assertEqual(pending["outcome"], "pending")
 
         state_comment = {"user": {"login": orch.CODEX_BOT}, "body": "<!-- codex-review-state:v1 " + json.dumps(
             {"code_review": {"commit_sha": head, "status": "completed", "has_any_findings": False}}) + " -->"}
-        self.box.update(checks={"60": [{"bucket": "pass", "name": "test", "link": ""}]}, comments={"60": [state_comment]})
+        self.box.update(policy={}, checks={"60": [{"bucket": "pass", "name": "test", "link": ""}]}, comments={"60": [state_comment]})
         passed = self.box.orch("gates", "--pr", "60")
         self.assertEqual((passed["ci"], passed["codex"], passed["outcome"]), ("passed", "passed", "gates passed"))
 
-        finding = {"user": {"login": orch.CODEX_BOT}, "original_commit_id": head, "path": "x.py", "line": 3,
-                   "body": "**P1 Badge  Handle empty input**\n\nDetails."}
-        self.box.update(inline={"60": [finding]})
+        self.box.update(pages=[[], [self.thread(head)]])
         findings = self.box.orch("gates", "--pr", "60")
         self.assertEqual(findings["codex"], "findings")
         self.assertEqual(findings["findings"][0]["severity"], "P1")
@@ -836,7 +907,9 @@ class GatesTest(SandboxTest):
     def test_pure_gate_rules(self):
         self.assertEqual(orch.ci_status([], 10, 90), "pending")
         self.assertEqual(orch.ci_status([{"bucket": "cancel"}], 0, 90), "failed")
-        self.assertTrue(orch.gate_outcome("skipped", "passed")["gatesPassed"])
+        mixed = [{"bucket": "pass", "name": "UI"}, {"bucket": "skipping", "name": "Rust Core"}]
+        self.assertEqual(orch.ci_status(mixed, 0, 90), "passed")
+        self.assertFalse(orch.gate_outcome("skipped", "passed")["gatesPassed"])
         self.assertEqual(orch.choose_merge_method(None, {"allow_squash_merge": True}), "squash")
         with self.assertRaises(orch.OrchError):
             orch.choose_merge_method(None, {})

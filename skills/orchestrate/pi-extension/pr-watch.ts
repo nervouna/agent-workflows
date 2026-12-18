@@ -1,25 +1,19 @@
+import { fileURLToPath } from "node:url";
 import type { ExtensionAPI } from "@earendil-works/pi-coding-agent";
 import { type Static, Type } from "typebox";
-import { type Commands, commandRunner, githubApi, type Repository, resolveRepository } from "./commands.ts";
+import { type Commands, commandRunner, LONG_TIMEOUT_MS, type Repository, resolveRepository } from "./commands.ts";
 import {
-	ciStatusFromChecks,
 	createPrWatchState,
-	createReviewRounds,
-	gateOutcome,
 	getProcessRegistry,
 	parseCodexReview,
 	prShaKey,
-	resolveReactionSince,
 } from "./helpers.mjs";
 
 const WatchParams = Type.Object({
 	prNumber: Type.Integer({ minimum: 1 }),
 	repo: Type.Optional(Type.String({ description: "GitHub OWNER/REPO or HOST/OWNER/REPO; defaults to the current repo" })),
 	commitSha: Type.Optional(Type.String({ pattern: "^[0-9a-fA-F]{7,40}$", description: "Current PR head SHA; defaults to the head when the watch starts" })),
-	waitForCI: Type.Optional(Type.Boolean({ default: true, description: "Wait for CI checks. Pass false on repositories without CI; a skipped gate counts as passed." })),
-	waitForCodex: Type.Optional(Type.Boolean({ default: true, description: "Wait for a Codex review. Pass false on repositories that do not use Codex review." })),
 	requestCodexReview: Type.Optional(Type.Boolean({ default: false })),
-	maxReviewRounds: Type.Optional(Type.Integer({ minimum: 1, default: 2 })),
 	noChecksGraceSeconds: Type.Optional(
 		Type.Number({
 			minimum: 0,
@@ -53,22 +47,22 @@ interface GateResult {
 	gatesPassed?: boolean;
 }
 
-export type PrWatchItem =
-	| { kind: "pr-entry"; customType: string; data: unknown }
-	| { kind: "codex-passed"; repo: string; prNumber: number; sha: string }
-	| { kind: "gate-result"; result: GateResult };
+export type PrWatchItem = { kind: "gate-result"; result: GateResult };
 
-const ROUND_ENTRY = "orchestrate-pr-round";
 const PASSED_ENTRY = "orchestrate-pr-passed";
 const GATE_RESULT = "pr-gate-result";
 
-async function readChecks(commands: Commands, pr: string, repo: string) {
-	const result = await commands.run("gh", ["pr", "checks", pr, "--repo", repo, "--json", "bucket,name,link"]);
-	if (!result.killed && !result.truncated) {
-		if (result.stdout.trim().startsWith("[")) return JSON.parse(result.stdout) as Check[];
-		if (/no checks reported/i.test(result.stderr)) return [];
-	}
-	throw new Error(`Could not read CI checks: ${result.stderr.trim().slice(-500) || `exit ${result.code}`}`);
+async function readGates(commands: Commands, repo: string, pr: number, sha: string, grace = 0, request = false) {
+	const script = fileURLToPath(new URL("../scripts/orch.py", import.meta.url));
+	const args = [script, "--repo", repo, "gates", "--pr", String(pr), "--sha", sha, "--no-checks-grace", String(grace)];
+	if (request) args.push("--request-review");
+	const output = await commands.checked("python3", args, { timeout: LONG_TIMEOUT_MS });
+	return JSON.parse(output) as GateResult & { settled: boolean; failedChecks: Check[] };
+}
+
+export async function requireGates(commands: Commands, repo: string, pr: number, sha: string) {
+	const gates = await readGates(commands, repo, pr, sha);
+	if (!gates.gatesPassed) throw new Error(`Merge blocked: ${gates.outcome} (CI: ${gates.ci}, Codex: ${gates.codex})`);
 }
 
 async function checkFailureTail(commands: Commands, repo: string, checks: Check[]) {
@@ -88,7 +82,7 @@ function formatResult(result: GateResult) {
 		`CI: ${result.ci}; Codex: ${result.codex}; reviewRound: ${result.reviewRound} / ${result.maxReviewRounds}`,
 		result.gatesPassed
 			? "Every gate passed on this head; finalize_pr defaults to it."
-			: "This head has not passed every gate; finalize_pr needs an explicit expectedHeadSha for it.",
+			: "Merge blocked until the gates pass on this head.",
 	];
 	if (result.ciFailureTail) lines.push(result.ciFailureTail);
 	for (const finding of result.findings.slice(0, 8)) {
@@ -105,18 +99,8 @@ export function registerPrWatch(
 	prWatchState: ReturnType<typeof createPrWatchState> = createPrWatchState(),
 ) {
 	const registry = getProcessRegistry();
-	const reviewRound = createReviewRounds();
-	const recorded = new Set<string>();
-	const requests = new Set<string>();
-	const persistedCodexPassed = new Set<string>();
 	const persistedGatesPassed = new Set<string>();
 
-	interface RoundEntry {
-		repo: string;
-		prNumber: number;
-		sha: string;
-		requested: boolean;
-	}
 	interface PassedEntry {
 		repo: string;
 		prNumber: number;
@@ -124,28 +108,14 @@ export function registerPrWatch(
 		codexPassed?: boolean;
 		gatesPassed?: boolean;
 	}
-	const roundKey = (entry: RoundEntry) => `${entry.repo.toLowerCase()}#${entry.prNumber}@${entry.sha}`;
-
 	pi.on("session_start", (_event, ctx) => {
 		for (const entry of ctx.sessionManager.getEntries()) {
 			if (entry.type !== "custom" || !entry.data) continue;
-			if (entry.customType === ROUND_ENTRY) {
-				const round = entry.data as RoundEntry;
-				reviewRound(round.repo, round.prNumber, round.sha, Infinity);
-				const key = roundKey(round);
-				recorded.add(key);
-				if (round.requested) requests.add(key);
-				continue;
-			}
 			if (entry.customType === PASSED_ENTRY) {
 				// Entries written before gatesPassed existed used `accepted`, which also covered heads
 				// with Codex findings; they are not trusted.
 				const passed = entry.data as PassedEntry;
 				const shaKey = prShaKey(passed.repo, passed.prNumber, passed.sha);
-				if (passed.codexPassed) {
-					prWatchState.markCodexPassed(passed.repo, passed.prNumber, passed.sha);
-					persistedCodexPassed.add(shaKey);
-				}
 				if (passed.gatesPassed) {
 					prWatchState.markGatesPassedHead(passed.repo, passed.prNumber, passed.sha);
 					persistedGatesPassed.add(shaKey);
@@ -154,45 +124,26 @@ export function registerPrWatch(
 		}
 	});
 
-	const recordCodexPassed = (repo: string, prNumber: number, sha: string) => {
-		prWatchState.markCodexPassed(repo, prNumber, sha);
-		const shaKey = prShaKey(repo, prNumber, sha);
-		if (persistedCodexPassed.has(shaKey)) return;
-		pi.appendEntry(PASSED_ENTRY, { repo, prNumber, sha, codexPassed: true });
-		persistedCodexPassed.add(shaKey);
-	};
-
-	// Runs in the active session's instance, whichever instance started the watch.
 	const handle = (item: PrWatchItem) => {
-		switch (item.kind) {
-			case "pr-entry":
-				pi.appendEntry(item.customType, item.data);
-				return;
-			case "codex-passed":
-				recordCodexPassed(item.repo, item.prNumber, item.sha);
-				return;
-			case "gate-result": {
-				const { result } = item;
-				if (result.gatesPassed && result.repo && result.commitSha) {
-					prWatchState.markGatesPassedHead(result.repo, result.prNumber, result.commitSha);
-					const shaKey = prShaKey(result.repo, result.prNumber, result.commitSha);
-					if (!persistedGatesPassed.has(shaKey)) {
-						pi.appendEntry(PASSED_ENTRY, {
-							repo: result.repo,
-							prNumber: result.prNumber,
-							sha: result.commitSha,
-							codexPassed: result.codex === "passed",
-							gatesPassed: true,
-						});
-						persistedGatesPassed.add(shaKey);
-					}
-				}
-				pi.sendMessage(
-					{ customType: GATE_RESULT, content: formatResult(result), display: true, details: { ...result } },
-					{ triggerTurn: true, deliverAs: "followUp" },
-				);
+		const { result } = item;
+		if (result.gatesPassed && result.repo && result.commitSha) {
+			prWatchState.markGatesPassedHead(result.repo, result.prNumber, result.commitSha);
+			const shaKey = prShaKey(result.repo, result.prNumber, result.commitSha);
+			if (!persistedGatesPassed.has(shaKey)) {
+				pi.appendEntry(PASSED_ENTRY, {
+					repo: result.repo,
+					prNumber: result.prNumber,
+					sha: result.commitSha,
+					codexPassed: result.codex === "passed",
+					gatesPassed: true,
+				});
+				persistedGatesPassed.add(shaKey);
 			}
 		}
+		pi.sendMessage(
+			{ customType: GATE_RESULT, content: formatResult(result), display: true, details: { ...result } },
+			{ triggerTurn: true, deliverAs: "followUp" },
+		);
 	};
 
 	const startWatch = (watchId: string, params: Static<typeof WatchParams>, cwd: string) => {
@@ -202,14 +153,14 @@ export function registerPrWatch(
 		const commands = commandRunner(cwd, controller.signal);
 		const result: GateResult = {
 			watchId, prNumber: params.prNumber, repo: params.repo, commitSha: params.commitSha,
-			ci: (params.waitForCI ?? true) ? "pending" : "skipped",
-			codex: (params.waitForCodex ?? true) ? "pending" : "skipped",
-			findings: [], reviewRound: 0, maxReviewRounds: params.maxReviewRounds ?? 2,
+			ci: "pending",
+			codex: "pending",
+			findings: [], reviewRound: 0, maxReviewRounds: 2,
 		};
 		let repo: Repository | undefined;
 		let pollTimer: ReturnType<typeof setTimeout> | undefined;
 		let deadlineTimer: ReturnType<typeof setTimeout> | undefined;
-		let reactionSince = startedAt;
+		let request = params.requestCodexReview ?? false;
 
 		const stop = () => {
 			registry.watches.delete(watchId);
@@ -228,114 +179,25 @@ export function registerPrWatch(
 			const response = await commands.checked("gh", ["pr", "view", pr, "--repo", repo!.selector, "--json", "headRefOid"]);
 			return JSON.parse(response).headRefOid as string;
 		};
-		const commitTimestamp = async (sha: string) => {
-			try {
-				const response = await commands.checked("gh", ["api", "--hostname", repo!.host, `repos/${repo!.name}/commits/${sha}`]);
-				const data = JSON.parse(response) as { commit?: { committer?: { date?: string }; author?: { date?: string } } };
-				const rawDate = data.commit?.committer?.date ?? data.commit?.author?.date;
-				return rawDate ? Date.parse(rawDate) : Number.NaN;
-			} catch {
-				return Number.NaN;
-			}
-		};
-		const initialize = async () => {
-			repo = await resolveRepository(commands, params.repo);
-			result.repo = repo.selector;
-			const head = await currentHead();
-			if (result.commitSha && !head.startsWith(result.commitSha.toLowerCase())) {
-				throw new Error(`Requested commit is not the current PR head (${head}).`);
-			}
-			result.commitSha = head;
-			if (result.codex === "skipped" && !params.requestCodexReview) return;
-			const alreadyPassed = prWatchState.hasCodexPassed(repo.selector, params.prNumber, head);
-			if (result.codex !== "skipped" && alreadyPassed) {
-				result.codex = "passed";
-			}
-			const round = reviewRound(repo.selector, params.prNumber, head, result.maxReviewRounds);
-			result.reviewRound = round.round;
-			if (!round.allowed) {
-				result.codex = "round limit exceeded";
-				throw new Error("Codex review round limit exceeded.");
-			}
-			const entry: RoundEntry = { repo: repo.selector, prNumber: params.prNumber, sha: head, requested: false };
-			const key = roundKey(entry);
-			const shouldRequest = (params.requestCodexReview ?? false) && !requests.has(key) && !alreadyPassed;
-			entry.requested = shouldRequest;
-			if (!recorded.has(key) || entry.requested) {
-				registry.deliver({ kind: "pr-entry", customType: ROUND_ENTRY, data: entry });
-				recorded.add(key);
-			}
-			if (entry.requested) {
-				requests.add(key);
-				reactionSince = resolveReactionSince({
-					requestCodexReview: true,
-					requested: true,
-					requestTimestampMs: Date.now(),
-					startedAtMs: startedAt,
-				});
-				await commands.checked("gh", ["pr", "comment", pr, "--repo", repo.selector, "--body", "@codex review"]);
-				return;
-			}
-			if (result.codex === "pending") {
-				const commitTimestampMs = await commitTimestamp(head);
-				reactionSince = resolveReactionSince({
-					requestCodexReview: params.requestCodexReview ?? false,
-					requested: false,
-					commitTimestampMs,
-					startedAtMs: startedAt,
-				});
-			}
-		};
-		const readCodex = async () => {
-			const [comments, inline] = await Promise.allSettled([
-				githubApi(commands, repo!, `issues/${pr}/comments`),
-				githubApi(commands, repo!, `pulls/${pr}/comments`),
-			]);
-			if (comments.status === "rejected") throw comments.reason;
-			if (inline.status === "rejected") throw inline.reason;
-			const review = parseCodexReview(comments.value, inline.value, [], result.commitSha, reactionSince);
-			if (review.status !== "pending") return review;
-			const reactions = await githubApi(commands, repo!, `issues/${pr}/reactions`);
-			return parseCodexReview(comments.value, inline.value, reactions, result.commitSha, reactionSince);
-		};
-		const readCI = async () => {
-			const checks = await readChecks(commands, pr, repo!.selector);
-			const status = ciStatusFromChecks(checks, {
-				elapsedMs: Date.now() - startedAt,
-				noChecksGraceMs: (params.noChecksGraceSeconds ?? 90) * 1000,
-			});
-			if (status !== "failed") return { status };
-			const failures = checks.filter((check) => check.bucket === "fail" || check.bucket === "cancel");
-			return { status, tail: await checkFailureTail(commands, repo!.selector, failures) };
-		};
 		const poll = async () => {
-			if (!repo) await initialize();
-			else if (await currentHead() !== result.commitSha) throw new Error("PR head changed; start a new watch for the new SHA.");
-			const [ci, codex] = await Promise.allSettled([
-				result.ci === "pending" ? readCI() : undefined,
-				result.codex === "pending" ? readCodex() : undefined,
-			]);
-			if (await currentHead() !== result.commitSha) throw new Error("PR head changed during polling; the results were discarded.");
-			if (ci.status === "fulfilled" && ci.value) {
-				result.ci = ci.value.status;
-				result.ciFailureTail = ci.value.tail;
-			}
-			if (codex.status === "fulfilled" && codex.value) {
-				result.codex = codex.value.status;
-				result.findings = codex.value.findings;
-				if (codex.value.status === "passed" && result.commitSha) {
-					registry.deliver({ kind: "codex-passed", repo: repo!.selector, prNumber: params.prNumber, sha: result.commitSha });
+			if (!repo) {
+				repo = await resolveRepository(commands, params.repo);
+				result.repo = repo.selector;
+				const head = await currentHead();
+				if (result.commitSha && !head.startsWith(result.commitSha.toLowerCase())) {
+					throw new Error(`Requested commit is not the current PR head (${head}).`);
 				}
+				result.commitSha = head;
 			}
-			if (ci.status === "rejected") {
-				result.ci = "error";
-				throw ci.reason;
-			}
-			if (codex.status === "rejected") {
-				result.codex = "error";
-				throw codex.reason;
-			}
-			const gate = gateOutcome(result.ci, result.codex);
+			const elapsed = Math.floor((Date.now() - startedAt) / 1000);
+			const grace = Math.max(0, Math.ceil(params.noChecksGraceSeconds ?? 90) - elapsed);
+			const gate = await readGates(commands, repo.selector, params.prNumber, result.commitSha!, grace, request);
+			request = false;
+			result.ci = gate.ci;
+			result.codex = gate.codex;
+			result.findings = gate.findings;
+			result.reviewRound = gate.reviewRound;
+			if (gate.failedChecks.length) result.ciFailureTail = await checkFailureTail(commands, repo.selector, gate.failedChecks);
 			if (gate.settled) finish(gate.outcome!, gate.gatesPassed);
 			else if (registry.watches.has(watchId)) schedule((params.pollIntervalSeconds ?? 15) * 1000);
 		};
