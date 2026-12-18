@@ -20,7 +20,7 @@ function findPi() {
 	}
 }
 
-const PI = findPi();
+const PI = process.env.PI_TEST_PACKAGE || findPi();
 
 function setupSandbox() {
 	const root = fs.realpathSync(fs.mkdtempSync(path.join(os.tmpdir(), "orchestrate-runtime-")));
@@ -38,6 +38,7 @@ function setupSandbox() {
 	}
 	fs.mkdirSync(path.join(root, "scripts"));
 	fs.copyFileSync(path.join(HERE, "..", "scripts", "usage.py"), path.join(root, "scripts", "usage.py"));
+	fs.copyFileSync(path.join(HERE, "..", "scripts", "orch.py"), path.join(root, "scripts", "orch.py"));
 	const fakePi = path.join(root, "fake-pi.mjs");
 	fs.writeFileSync(fakePi, `let input = "";
 process.stdin.on("data", (c) => { input += c; });
@@ -114,6 +115,10 @@ if (cmd === "pr" && sub === "edit" && flag("--base")) {
 	if (stacked) { stacked.baseRefName = flag("--base"); save(); process.exit(0); }
 }
 if (cmd === "pr" && sub === "edit") { state.pr.body = flag("--body"); save(); process.exit(0); }
+if (cmd === "api" && sub === "graphql") {
+	out([{ data: { repository: { policy: { text: JSON.stringify({ codexReview: false }) },
+		pullRequest: { reviewThreads: { nodes: [], pageInfo: { hasNextPage: false } } } } } }]);
+}
 if (cmd === "api") {
 	const endpoint = args.find((a) => a.startsWith("repos/"));
 	if (args.includes("DELETE")) { state.deletedRefs = [...(state.deletedRefs ?? []), endpoint.split("/").pop()]; save(); process.exit(0); }
@@ -310,7 +315,7 @@ test("PR tools: gate outcomes, merge refusal before writes, one review per head,
 		});
 
 		// No CI checks after the grace period settles the watch without passing it.
-		await pi.tools.watch_pr.execute("w1", { prNumber: 10, waitForCodex: false, noChecksGraceSeconds: 0, pollIntervalSeconds: 1 }, undefined, undefined, ctx);
+		await pi.tools.watch_pr.execute("w1", { prNumber: 10, noChecksGraceSeconds: 0, pollIntervalSeconds: 1 }, undefined, undefined, ctx);
 		await waitFor(() => pi.log.some((entry) => entry.customType === "pr-gate-result"));
 		const settled = pi.log.find((entry) => entry.customType === "pr-gate-result");
 		assert.match(settled.content, /settled without passing \(no CI checks reported\)/);
@@ -318,7 +323,9 @@ test("PR tools: gate outcomes, merge refusal before writes, one review per head,
 		// Without a gates-passed head, finalize_pr refuses before writing anything.
 		await assert.rejects(pi.tools.finalize_pr.execute("f0", { prNumber: 10 }, undefined, undefined, ctx), /Pass expectedHeadSha/);
 		const writes = (calls) => calls.filter((call) => call[0] === "pr" && ["comment", "edit", "merge"].includes(call[1]));
+		await assert.rejects(pi.tools.finalize_pr.execute("blocked", { prNumber: 10, expectedHeadSha: head }, undefined, undefined, ctx), /Merge blocked/);
 		assert.deepEqual(writes(shim.calls()), []);
+		shim.update({ checks: [{ bucket: "pass", name: "UI" }, { bucket: "skipping", name: "Rust Core" }] });
 
 		// The project's declared post-merge cleanup runs in the main checkout, only after a confirmed merge.
 		const marker = path.join(root, "post-merge.json");
@@ -346,7 +353,7 @@ test("PR tools: gate outcomes, merge refusal before writes, one review per head,
 
 		// Passing checks pass the gates, so finalize_pr may default to that head.
 		shim.update({ checks: [{ bucket: "pass", name: "test", link: "" }], pr: { ...state.pr, state: "OPEN", number: 11, headRefName: "11-next" } });
-		await pi.tools.watch_pr.execute("w2", { prNumber: 11, waitForCodex: false, pollIntervalSeconds: 1 }, undefined, undefined, ctx);
+		await pi.tools.watch_pr.execute("w2", { prNumber: 11, pollIntervalSeconds: 1 }, undefined, undefined, ctx);
 		await waitFor(() => pi.log.filter((entry) => entry.customType === "pr-gate-result").length === 2);
 		assert.match(pi.log.filter((entry) => entry.customType === "pr-gate-result")[1].content, /: gates passed/);
 

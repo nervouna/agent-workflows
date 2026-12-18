@@ -1,3 +1,4 @@
+import { requireGates } from "./pr-watch.ts";
 import { existsSync, readFileSync } from "node:fs";
 import * as path from "node:path";
 import { fileURLToPath } from "node:url";
@@ -258,6 +259,7 @@ export function registerPrDelivery(
 				// Everything that can refuse the merge is decided before anything is written.
 				const expectedHead = params.expectedHeadSha ?? prWatchState?.getGatesPassedHead(repo.selector, pr.number);
 				const targetHeadSha = resolveExpectedHeadSha(pr.headRefOid, expectedHead, { required: open });
+				if (open) await requireGates(commands, repo.selector, pr.number, targetHeadSha);
 				const mergeMethod = open ? chooseMergeMethod(params.mergeMethod, await readAllowedMergeMethods(commands, repo)) : undefined;
 
 				const worktrees = await listWorktrees(repoRoot, signal);
@@ -309,6 +311,7 @@ export function registerPrDelivery(
 				}
 
 				if (open) {
+					await requireGates(commands, repo.selector, pr.number, targetHeadSha);
 					const merge = ["pr", "merge", ...prArgs, `--${mergeMethod}`, "--match-head-commit", targetHeadSha];
 					const outcome = await commands.run("gh", merge, { timeout: LONG_TIMEOUT_MS });
 					const confirmed = await readPullRequest(commands, repo.selector, pr.number);

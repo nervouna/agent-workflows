@@ -270,18 +270,17 @@ export function parseCodexReview(comments, inline, reactions, commitSha, reactio
 export function ciStatusFromChecks(checks, { elapsedMs = 0, noChecksGraceMs = 90_000 } = {}) {
 	if (checks.some((check) => check.bucket === "fail" || check.bucket === "cancel")) return "failed";
 	if (!checks.length) return elapsedMs >= noChecksGraceMs ? "none" : "pending";
-	return checks.every((check) => check.bucket === "pass" || check.bucket === "skipping") ? "passed" : "pending";
+	if (checks.some((check) => !["pass", "skipping"].includes(check.bucket))) return "pending";
+	return checks.some((check) => check.bucket === "pass") ? "passed" : "skipped";
 }
 
-// Only passed or explicitly skipped gates make a head "gates passed". Codex findings and a
-// missing CI run settle the watch without passing it.
 export function gateOutcome(ci, codex) {
 	if (ci === "failed" || codex === "failed") return { settled: true, gatesPassed: false, outcome: "gate failed" };
 	if (ci === "pending" || codex === "pending") return { settled: false, gatesPassed: false };
 	const ok = (status) => status === "passed" || status === "skipped";
-	if (ok(ci) && ok(codex)) return { settled: true, gatesPassed: true, outcome: "gates passed" };
+	if (ci === "passed" && ok(codex)) return { settled: true, gatesPassed: true, outcome: "gates passed" };
 	const reasons = [];
-	if (!ok(ci)) reasons.push(ci === "none" ? "no CI checks reported" : `CI ${ci}`);
+	if (ci !== "passed") reasons.push(ci === "none" ? "no CI checks reported" : `CI ${ci}`);
 	if (!ok(codex)) reasons.push(codex === "findings" ? "Codex findings" : `Codex ${codex}`);
 	return { settled: true, gatesPassed: false, outcome: `settled without passing (${reasons.join(", ")})` };
 }
