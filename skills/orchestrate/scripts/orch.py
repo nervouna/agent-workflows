@@ -981,6 +981,21 @@ def cmd_sync(args, repo):
 # --- PR gates --------------------------------------------------------------------------------
 
 
+def review_states(comments):
+    for entry in comments:
+        if (entry.get("user") or {}).get("login") != CODEX_BOT:
+            continue
+        marker = re.search(r"<!--\s*codex-review-state:v1\s+(.*?)\s*-->", entry.get("body") or "", re.S)
+        if not marker:
+            continue
+        try:
+            payload = json.loads(marker.group(1))
+        except ValueError:
+            continue
+        if isinstance(payload, dict):
+            yield entry, payload
+
+
 def parse_codex_review(comments, inline, reactions, sha, reaction_since):
     """Codex's verdict for one commit, from its state markers, inline comments and reactions."""
     findings = []
@@ -1000,16 +1015,7 @@ def parse_codex_review(comments, inline, reactions, sha, reaction_since):
         })
     states = {}
     foreign = False
-    for entry in comments:
-        if (entry.get("user") or {}).get("login") != CODEX_BOT:
-            continue
-        marker = re.search(r"<!--\s*codex-review-state:v1\s+(.*?)\s*-->", entry.get("body") or "", re.S)
-        if not marker:
-            continue
-        try:
-            payload = json.loads(marker.group(1))
-        except ValueError:
-            continue
+    for _, payload in review_states(comments):
         for key in ("code_review", "security_review"):
             review = (payload or {}).get(key) or {}
             if review.get("commit_sha") == sha:
@@ -1156,35 +1162,72 @@ def thread_handled(repo, thread, level, second):
     return True
 
 
-def review_history(repo, threads, requests, sha):
+def review_events(threads, sha, comments, reactions, commit_time):
     reviews = {}
+    reviewed_heads = set()
     for thread in threads:
         root = thread["root"]
         review = root["pullRequestReview"]
         if not review or not review["submittedAt"] or not root["originalCommit"]:
             raise OrchError("Incomplete Codex review history")
-        reviews[review["id"]] = parse_time(review["submittedAt"])
-    rounds = max(1 + len(requests), len(reviews))
-    second_start = parse_time(requests[0]["created_at"]) if requests else None
-    if len(reviews) >= 2:
-        second_start = sorted(reviews.values())[1]
+        head = root["originalCommit"]["oid"]
+        reviews[review["id"]] = (parse_time(review["submittedAt"]).timestamp(), head)
+        reviewed_heads.add(head)
+
+    events = [(time, review_id, head) for review_id, (time, head) in reviews.items()]
+    for entry, payload in review_states(comments):
+        code = payload.get("code_review") or {}
+        head = code.get("commit_sha")
+        if not head or head in reviewed_heads or code.get("status") == "skipped":
+            continue
+        date = entry.get("updated_at") or entry.get("created_at")
+        events.append((parse_time(date).timestamp() if date else float("inf"), None, head))
+        reviewed_heads.add(head)
+    previous = any(time <= commit_time for time, _, _ in events)
+    for reaction in reactions:
+        if (reaction.get("user") or {}).get("login") != CODEX_BOT:
+            continue
+        if reaction.get("content") not in ("eyes", "+1"):
+            continue
+        time = parse_time(reaction["created_at"]).timestamp()
+        if time <= commit_time:
+            if not previous:
+                events.append((time, None, "previous"))
+                previous = True
+        elif sha not in reviewed_heads:
+            events.append((time, None, sha))
+            reviewed_heads.add(sha)
+    return events
+
+
+def review_history(repo, threads, requests, sha, events):
+    timeline = [(time, None, None) for time in requests]
+    timeline.extend(events)
+    rounds = 0
+    pending = False
     current = False
+    review_rounds = {}
+    for _, review_id, head in sorted(timeline, key=lambda event: event[0]):
+        if head is None or not pending:
+            rounds += 1
+        pending = head is None
+        current = head == sha
+        if review_id:
+            review_rounds[review_id] = rounds
+
     findings = []
     for thread in threads:
         root = thread["root"]
-        if root["originalCommit"]["oid"] == sha:
-            current = True
         title = root["body"].strip().split("\n", 1)[0]
         severity = re.search(r"\bP[0-4](?=\b|[-_])", title, re.I)
         level = severity.group().upper() if severity else "unrated"
-        submitted = reviews[root["pullRequestReview"]["id"]]
-        second = second_start is not None and submitted >= second_start
+        second = review_rounds[root["pullRequestReview"]["id"]] >= 2
         if thread_handled(repo, thread, level, second):
             continue
         findings.append({"thread": thread["id"], "url": root["url"], "path": root["path"],
                          "line": root["originalLine"], "severity": level,
                          "excerpt": title[:180], "resolved": thread["isResolved"], "answered": thread["answered"]})
-    return current, {"reviewRound": rounds, "findings": findings}
+    return current, pending, {"reviewRound": rounds, "findings": findings}
 
 
 def codex_gate(repo, number, sha, request):
@@ -1194,8 +1237,15 @@ def codex_gate(repo, number, sha, request):
             raise OrchError("Codex review is disabled")
         return {"codex": "skipped", "reviewRound": 0, "findings": []}
     comments = repo.api(f"issues/{number}/comments", paginate=True)
-    requests = [c for c in comments if re.match(r"^@codex\s+review\b", (c.get("body") or "").strip(), re.I)]
-    current, result = review_history(repo, threads, requests, sha)
+    requests = sorted(
+        parse_time(c["created_at"]).timestamp() for c in comments
+        if re.match(r"^@codex\s+review\b", (c.get("body") or "").strip(), re.I)
+    )
+    commit = repo.api(f"commits/{sha}")
+    since = parse_time(commit["commit"]["committer"]["date"]).timestamp()
+    reactions = repo.api(f"issues/{number}/reactions", paginate=True)
+    events = review_events(threads, sha, comments, reactions, since)
+    current, pending, result = review_history(repo, threads, requests, sha, events)
     findings = result["findings"]
     if result["reviewRound"] > 2:
         return dict(result, codex="round limit exceeded")
@@ -1211,24 +1261,24 @@ def codex_gate(repo, number, sha, request):
         if request:
             raise OrchError("Codex review is disabled")
         return dict(result, codex="skipped")
-    if threads and not current and not requests and result["reviewRound"] == 2:
-        return dict(result, codex="human decision required")
-    if threads and not current and not requests:
-        if not request:
+    if pending:
+        return dict(result, codex="pending")
+    rounds = result["reviewRound"]
+    if not current:
+        if rounds >= 2:
+            return dict(result, codex="human decision required")
+        if request:
+            full_sha(sha, repo.pr(number, "headRefOid")["headRefOid"])
+            run(["gh", "pr", "comment", str(number), "--repo", repo.selector, "--body", "@codex review"], repo.cwd)
+            return dict(result, reviewRound=rounds + 1, codex="pending")
+        if rounds:
             return dict(result, codex="second review required")
-        full_sha(sha, repo.pr(number, "headRefOid")["headRefOid"])
-        run(["gh", "pr", "comment", str(number), "--repo", repo.selector, "--body", "@codex review"], repo.cwd)
-        return dict(result, reviewRound=2, codex="pending")
-    if request and not requests:
-        raise OrchError("Only request round two after fixing first-round findings on a new head")
-    commit = repo.api(f"commits/{sha}")
-    since = parse_time(commit["commit"]["committer"]["date"]).timestamp()
     if requests:
-        since = max(since, parse_time(requests[0]["created_at"]).timestamp())
-    reactions = repo.api(f"issues/{number}/reactions", paginate=True)
+        since = max(since, requests[-1])
     review = parse_codex_review(comments, [], reactions, sha, since)
     status = review["status"]
-    if current and status != "failed":
+    current_threads = any(thread["root"]["originalCommit"]["oid"] == sha for thread in threads)
+    if current and current_threads and status != "failed":
         if status == "findings":
             status = "passed"
         if status == "pending" and not any(
@@ -1469,7 +1519,7 @@ def build_parser():
     p = sub.add_parser("gates", help="CI and Codex review status for the PR head.")
     p.add_argument("--pr", type=int, required=True)
     p.add_argument("--sha", help="Expected head. Default: the current head.")
-    p.add_argument("--request-review", action="store_true", help="Request round two once after fixing round one.")
+    p.add_argument("--request-review", action="store_true", help="Request the first review or a second review on a new head.")
     p.add_argument("--wait", type=int, default=0, help="Keep checking for up to this many seconds until the gates settle.")
     p.add_argument("--interval", type=int, default=15)
     p.add_argument("--no-checks-grace", type=int, default=90, help="Seconds zero CI checks count as not registered yet (from the start of this command).")
