@@ -822,6 +822,68 @@ class GatesTest(SandboxTest):
                 "createdAt": "2026-12-02T00:00:00Z", "pullRequestReview": {"id": sha, "submittedAt": "2026-12-02T00:00:00Z"}}
         return {"id": "thread", "last": {"nodes": [{"body": "ack"}]}, "isResolved": resolved, "comments": {"totalCount": 1 + answered, "nodes": [root]}}
 
+    def test_manual_first_review_and_retry(self):
+        head = "f" * 40
+        self.box.pr(60, head, "60-x")
+        self.box.update(policy={"codexReview": True})
+
+        def gates(*args):
+            return self.box.orch("gates", "--pr", "60", *args)
+
+        self.assertEqual(gates()["reviewRound"], 0)
+        self.assertEqual(gates("--request-review")["reviewRound"], 1)
+        self.assertEqual(gates("--request-review")["reviewRound"], 1)
+        self.assertEqual(len(self.box.state()["comments"]["60"]), 1)
+        first = self.thread("a" * 40)
+        self.box.update(pages=[[first]])
+        self.assertEqual(gates()["codex"], "findings")
+        first["isResolved"] = True
+        first["comments"]["totalCount"] = 2
+        self.box.update(pages=[[first]])
+        self.assertEqual(gates()["codex"], "second review required")
+        self.assertEqual(gates("--request-review")["reviewRound"], 2)
+        comments = self.box.state()["comments"]
+        comments["60"][1]["created_at"] = "2026-12-03T00:00:00Z"
+        self.box.update(comments=comments)
+        self.assertEqual(gates("--request-review")["codex"], "pending")
+        self.assertEqual(len(self.box.state()["comments"]["60"]), 2)
+        second = self.thread(head)
+        second["comments"]["nodes"][0]["pullRequestReview"]["submittedAt"] = "2026-12-04T00:00:00Z"
+        self.box.update(pages=[[first, second]])
+        self.assertEqual(gates()["codex"], "human decision required")
+
+    def test_previous_approval_counts_but_cannot_pass_a_new_head(self):
+        head = "f" * 40
+        self.box.pr(60, head, "60-x")
+        approval = {"user": {"login": orch.CODEX_BOT}, "content": "+1", "created_at": "2026-11-29T00:00:00Z"}
+        self.box.update(policy={}, reactions={"60": [approval]})
+        result = self.box.orch("gates", "--pr", "60")
+        self.assertEqual((result["reviewRound"], result["codex"]), (1, "second review required"))
+        result = self.box.orch("gates", "--pr", "60", "--request-review")
+        self.assertEqual(result["reviewRound"], 2)
+        old = self.thread("a" * 40, "P2", True, True)
+        old["last"]["nodes"][0]["body"] = "Tracked in https://github.com/owner/repo/issues/42"
+        self.box.update(pages=[[old]])
+        result = self.box.orch("gates", "--pr", "60", "--request-review")
+        self.assertEqual((result["reviewRound"], result["codex"]), (2, "human decision required"))
+        self.assertEqual(len(self.box.state()["comments"]["60"]), 1)
+
+    def test_automatic_review_signals_share_one_round(self):
+        head = "f" * 40
+        self.box.pr(60, head, "60-x")
+        bot = {"login": orch.CODEX_BOT}
+        eyes = {"user": bot, "content": "eyes", "created_at": "2026-12-01T00:00:00Z"}
+        self.box.update(policy={}, reactions={"60": [eyes]})
+        result = self.box.orch("gates", "--pr", "60", "--request-review")
+        self.assertEqual((result["reviewRound"], result["codex"]), (1, "pending"))
+        self.assertFalse(self.box.state()["comments"])
+        state = {"code_review": {"commit_sha": head, "status": "in_progress"}}
+        marker = {"user": bot, "body": "<!-- codex-review-state:v1 " + json.dumps(state) + " -->"}
+        self.box.update(reactions={}, comments={"60": [marker]})
+        self.assertEqual(self.box.orch("gates", "--pr", "60")["reviewRound"], 1)
+        self.box.update(reactions={"60": [eyes]}, pages=[[self.thread(head), self.thread(head)]])
+        self.assertEqual(self.box.orch("gates", "--pr", "60")["reviewRound"], 1)
+
     def test_rounds_and_merge_guards(self):
         head = "f" * 40
         self.box.pr(60, head, "60-x")
