@@ -788,6 +788,8 @@ def stop_timed_out_runner(proc):
 
 
 def execute(command, cwd, log_path, timeout):
+    if signal.getsignal(signal.SIGCHLD) == signal.SIG_IGN:
+        raise SystemExit("cannot safely start a runner while SIGCHLD is ignored")
     start = time.time()
     with open(str(log_path), "wb") as log:
         proc = subprocess.Popen(

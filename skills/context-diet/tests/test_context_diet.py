@@ -307,6 +307,30 @@ class Transcripts(unittest.TestCase):
 
 
 class RunnerTimeout(Fixture):
+    def test_ignored_sigchld_is_rejected_before_launch(self):
+        script = textwrap.dedent("""
+            import runpy
+            import signal
+            import sys
+            from concurrent.futures import ThreadPoolExecutor
+
+            signal.signal(signal.SIGCHLD, signal.SIG_IGN)
+            execute = runpy.run_path(sys.argv[1])["execute"]
+            with ThreadPoolExecutor(max_workers=1) as pool:
+                pool.submit(execute, "touch started", ".", "runner.log", 5).result()
+            """)
+        result = subprocess.run(
+            [sys.executable, "-c", script, str(SCRIPT)],
+            cwd=self.repo,
+            capture_output=True,
+            text=True,
+            timeout=10,
+        )
+        self.assertFalse((self.repo / "started").exists())
+        self.assertFalse((self.repo / "runner.log").exists())
+        self.assertNotEqual(result.returncode, 0)
+        self.assertIn("SIGCHLD is ignored", result.stderr)
+
     def test_shell_exit_does_not_leave_a_writer_in_the_checkout(self):
         write(self.tmp / "writer.py", """
             import fcntl
