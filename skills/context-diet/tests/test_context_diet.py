@@ -1,9 +1,11 @@
 """Tests for bin/context-diet. Run: python3 -m unittest discover -s tests (Python 3.9+, git)."""
 
 import contextlib
+import fcntl
 import io
 import json
 import os
+import shlex
 import shutil
 import subprocess
 import sys
@@ -302,6 +304,33 @@ class Transcripts(unittest.TestCase):
             self.assertFalse((root / "run.sh").is_symlink())
             self.assertEqual((root / "run.sh").read_text(), "probe\n")
             self.assertEqual((outside / "keep.sh").read_text(), "outside\n")
+
+
+class RunnerTimeout(Fixture):
+    def test_shell_exit_does_not_leave_a_writer_in_the_checkout(self):
+        write(self.tmp / "writer.py", """
+            import fcntl
+            import signal
+            from pathlib import Path
+
+            signal.signal(signal.SIGTERM, signal.SIG_IGN)
+            with open("../ready", "w") as ready:
+                fcntl.flock(ready, fcntl.LOCK_EX)
+                print("ready", file=ready, flush=True)
+                with open("../release") as release:
+                    fcntl.flock(release, fcntl.LOCK_SH)
+                Path("late").touch()
+            """)
+        command = f"trap 'exit 23' TERM; {shlex.quote(sys.executable)} ../writer.py & wait"
+        with (self.tmp / "release").open("w") as release:
+            fcntl.flock(release, fcntl.LOCK_EX)
+            result = cd.execute(command, self.repo, self.tmp / "runner.log", timeout=1)
+        self.assertTrue(result["timed_out"])
+        self.assertEqual(result["exit"], 23)
+        with (self.tmp / "ready").open() as ready:
+            fcntl.flock(ready, fcntl.LOCK_SH)
+            self.assertEqual(ready.read(), "ready\n")
+        self.assertFalse((self.repo / "late").exists())
 
 
 class Rule(unittest.TestCase):
