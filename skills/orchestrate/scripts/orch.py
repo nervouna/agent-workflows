@@ -996,8 +996,77 @@ def review_states(comments):
             yield entry, payload
 
 
-def parse_codex_review(comments, inline, reactions, sha, reaction_since):
-    """Codex's verdict for one commit, from its state markers, inline comments and reactions."""
+REVIEW_RECEIPT = re.compile(
+    r"<!-- codex-review-receipt:v1 -->\n\n"
+    r"(?:(?P<code>Codex Review: Didn't find any major issues\."
+    r"(?: Can't wait for the next one!| :\+1:| Breezy!)?)"
+    r"|### 🛡️ Codex Security Review\n\n"
+    r"Security review completed\. No security issues were found in this pull request\.)"
+    r"\n\n\*\*Reviewed commit:\*\* `(?P<ref>[0-9a-f]{10}|[0-9a-f]{40})`"
+    r"(?:\n\n\[[^\]\n]+\]\([^\n]+\)"
+    r"(?:\n\n_Only the user who started this review can view the report in Codex\._)?)?"
+    r"(?:\n\n<details>.*</details>)?", re.S
+)
+
+
+def review_requests(comments):
+    requests = {"code_review": [], "security_review": []}
+    for entry in comments:
+        match = re.match(r"^@codex\s+(security\s+)?review\b", (entry.get("body") or "").strip(), re.I)
+        if match:
+            kind = "security_review" if match[1] else "code_review"
+            requests[kind].append(parse_time(entry["created_at"]).timestamp())
+    for times in requests.values():
+        times.sort()
+    return requests
+
+
+def review_receipts(repo, comments, sha, since, requests):
+    receipts = {}
+    previous = {}
+    resolved = {}
+    for entry in comments:
+        author = entry.get("user") or {}
+        if author.get("login") != CODEX_BOT or author.get("type") != "Bot":
+            continue
+        created = entry.get("created_at")
+        if not isinstance(created, str) or created != entry.get("updated_at"):
+            continue
+        body = (entry.get("body") or "").strip().replace("\r\n", "\n")
+        match = REVIEW_RECEIPT.fullmatch(body)
+        if not match or body.count("**Reviewed commit:**") != 1:
+            continue
+        kind = "code_review" if match["code"] else "security_review"
+        ref = match["ref"]
+        try:
+            stamp = parse_time(created)
+        except ValueError:
+            continue
+        starts = requests[kind]
+        if stamp.tzinfo is None or not starts:
+            continue
+        at = stamp.timestamp()
+        if at < since:
+            if kind != "code_review" or at <= starts[0]:
+                continue
+        elif starts[-1] < since or at <= starts[-1] or not sha.startswith(ref):
+            continue
+        head = ref
+        if len(ref) < 40:
+            if ref not in resolved:
+                resolved[ref] = (repo.api(f"commits/{ref}") or {}).get("sha")
+            head = resolved[ref]
+            if not re.fullmatch(r"[0-9a-f]{40}", head or "") or not head.startswith(ref):
+                continue
+        if at < since and head != sha:
+            previous[head] = at
+        elif at >= since and head == sha:
+            receipts[kind] = at
+    return receipts, previous
+
+
+def parse_codex_review(comments, inline, reactions, sha, reaction_since, receipts=(), security_since=None):
+    """Codex's verdict for one commit, from its state markers, receipts, inline comments and reactions."""
     findings = []
     for entry in inline:
         if (entry.get("user") or {}).get("login") != CODEX_BOT or entry.get("in_reply_to_id"):
@@ -1015,17 +1084,28 @@ def parse_codex_review(comments, inline, reactions, sha, reaction_since):
         })
     states = {}
     foreign = False
-    for _, payload in review_states(comments):
+    security_fresh = False
+    for entry, payload in review_states(comments):
         for key in ("code_review", "security_review"):
             review = (payload or {}).get(key) or {}
             if review.get("commit_sha") == sha:
                 states[key] = review
+                if key == "security_review" and security_since is not None:
+                    date = entry.get("updated_at") or entry.get("created_at")
+                    security_fresh = date and parse_time(date).timestamp() > security_since
             elif review.get("commit_sha"):
                 foreign = True
+    for key in receipts:
+        states.setdefault(key, {"status": "completed"})
     reviews = list(states.values())
     if any(r.get("status") in ("failed", "error", "cancelled", "canceled") for r in reviews):
         return {"status": "failed", "findings": findings}
     code, security = states.get("code_review"), states.get("security_review")
+    if security_since is not None and (
+        not security or security.get("status") != "completed"
+        or not (security_fresh or "security_review" in receipts)
+    ):
+        return {"status": "pending", "findings": findings}
     if code and code.get("status") == "completed" and (not security or security.get("status") in ("completed", "skipped")):
         unresolved = any(r.get("has_unresolved_findings") or (r.get("has_any_findings") and r.get("has_unresolved_findings") is not False) for r in reviews)
         return {"status": "findings" if findings or unresolved else "passed", "findings": findings}
@@ -1162,7 +1242,7 @@ def thread_handled(repo, thread, level, second):
     return True
 
 
-def review_events(threads, sha, comments, reactions, commit_time):
+def review_events(threads, sha, comments, reactions, commit_time, previous_receipts):
     reviews = {}
     reviewed_heads = set()
     for thread in threads:
@@ -1175,13 +1255,20 @@ def review_events(threads, sha, comments, reactions, commit_time):
         reviewed_heads.add(head)
 
     events = [(time, review_id, head) for review_id, (time, head) in reviews.items()]
+    for head, time in previous_receipts.items():
+        if head not in reviewed_heads:
+            events.append((time, None, head))
+            reviewed_heads.add(head)
     for entry, payload in review_states(comments):
         code = payload.get("code_review") or {}
         head = code.get("commit_sha")
         if not head or head in reviewed_heads or code.get("status") == "skipped":
             continue
         date = entry.get("updated_at") or entry.get("created_at")
-        events.append((parse_time(date).timestamp() if date else float("inf"), None, head))
+        time = parse_time(date).timestamp() if date else float("inf")
+        if head != sha:
+            time = min(time, commit_time)
+        events.append((time, None, head))
         reviewed_heads.add(head)
     previous = any(time <= commit_time for time, _, _ in events)
     for reaction in reactions:
@@ -1237,15 +1324,18 @@ def codex_gate(repo, number, sha, request):
             raise OrchError("Codex review is disabled")
         return {"codex": "skipped", "reviewRound": 0, "findings": []}
     comments = repo.api(f"issues/{number}/comments", paginate=True)
-    requests = sorted(
-        parse_time(c["created_at"]).timestamp() for c in comments
-        if re.match(r"^@codex\s+review\b", (c.get("body") or "").strip(), re.I)
-    )
+    requests = review_requests(comments)
     commit = repo.api(f"commits/{sha}")
     since = parse_time(commit["commit"]["committer"]["date"]).timestamp()
+    receipts, previous = review_receipts(repo, comments, sha, since, requests)
     reactions = repo.api(f"issues/{number}/reactions", paginate=True)
-    events = review_events(threads, sha, comments, reactions, since)
-    current, pending, result = review_history(repo, threads, requests, sha, events)
+    events = review_events(threads, sha, comments, reactions, since, previous)
+    code_since = max([since, *requests["code_review"]])
+    if "code_review" in receipts and not any(
+        head == sha and time >= code_since for time, _, head in events
+    ):
+        events.append((receipts["code_review"], None, sha))
+    current, pending, result = review_history(repo, threads, requests["code_review"], sha, events)
     findings = result["findings"]
     if result["reviewRound"] > 2:
         return dict(result, codex="round limit exceeded")
@@ -1273,15 +1363,12 @@ def codex_gate(repo, number, sha, request):
             return dict(result, reviewRound=rounds + 1, codex="pending")
         if rounds:
             return dict(result, codex="second review required")
-    if requests:
-        since = max(since, requests[-1])
-    review = parse_codex_review(comments, [], reactions, sha, since)
+    security_since = max((at for at in requests["security_review"] if at >= since), default=None)
+    review = parse_codex_review(comments, [], reactions, sha, code_since, receipts, security_since)
     status = review["status"]
     current_threads = any(thread["root"]["originalCommit"]["oid"] == sha for thread in threads)
-    if current and current_threads and status != "failed":
-        if status == "findings":
-            status = "passed"
-        if status == "pending" and not any(
+    if current and current_threads and status == "pending":
+        if (security_since is None or "security_review" in receipts) and not any(
             (c.get("user") or {}).get("login") == CODEX_BOT and "codex-review-state:v1" in c.get("body", "")
             for c in comments
         ):
