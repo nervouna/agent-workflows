@@ -139,7 +139,17 @@ if args[0] == "api":
         number = int(re.search(r"milestone=(\d+)", [a for a in args if a.startswith("repos/")][0]).group(1))
         out([[i for i in state["issues"].values() if i.get("milestone") == number]])
     if endpoint.startswith("repos/owner/repo/commits/"):
-        out({"commit": {"committer": {"date": "2026-11-30T00:00:00Z"}}})
+        ref = endpoint.rsplit("/", 1)[1]
+        if len(ref) < 40:
+            if "move_to" in state:
+                state["prs"]["60"]["headRefOid"] = state["move_to"]
+                save()
+            matches = [sha for sha in state.get("commits", []) if sha.startswith(ref)]
+            if len(matches) != 1:
+                fail("gh: ambiguous commit (HTTP 422)")
+            out({"sha": matches[0]})
+        date = state.get("commit_date", "2026-11-30T00:00:00Z")
+        out({"sha": ref, "commit": {"committer": {"date": date}}})
 fail("gh stand-in: unhandled " + " ".join(args))
 '''
 
@@ -815,7 +825,227 @@ class WorktreeAndSyncTest(SandboxTest):
         self.assertEqual(sh(worktree, "git", "status", "--porcelain"), "")
 
 
+class ReceiptTest(unittest.TestCase):
+    head = "b" * 40
+
+    def receipt(self, verdict):
+        at = "2026-12-05T00:00:00Z"
+        return {"user": {"login": orch.CODEX_BOT, "type": "Bot"}, "created_at": at, "updated_at": at,
+                "body": f"<!-- codex-review-receipt:v1 -->\n\n{verdict}\n\n**Reviewed commit:** `{self.head}`"}
+
+    def test_only_known_clean_code_endings_count(self):
+        endings = (
+            "", ":+1:", "Bravo.", "Can't wait for the next one!", "Keep it up!", "Delightful!",
+            "Another round soon, please!", "More of your lovely PRs please.", "Keep them coming!",
+            "Nice work!", ":rocket:", "Breezy!", "Hooray!", ":tada:", "Chef's kiss.",
+            "What shall we delve into next?", "You're on a roll.", "Swish!",
+            "Already looking forward to the next diff.",
+        )
+        unknown = ("Good.", "Bravo!", "Nice work! One issue remains.", "Keep it up!\nReview failed.")
+        for ending in endings + unknown:
+            with self.subTest(ending=ending):
+                verdict = f"Codex Review: Didn't find any major issues. {ending}".rstrip()
+                receipts, _ = orch.review_receipts(None, [self.receipt(verdict)], self.head, 0, {"code_review": [1]})
+                self.assertEqual("code_review" in receipts, ending in endings)
+
+    def test_only_an_empty_security_placeholder_can_be_supplied_by_a_clean_receipt(self):
+        empty = {"commit_sha": None, "status": None, "has_any_findings": None, "has_unresolved_findings": None}
+        code = self.receipt("Codex Review: Didn't find any major issues.")
+        secure = self.receipt("### 🛡️ Codex Security Review\n\n"
+                              "Security review completed. No security issues were found in this pull request.")
+        requests = {"code_review": [1], "security_review": [2]}
+
+        def status(state, *reports):
+            payload = {"code_review": {"commit_sha": "a" * 40, "status": "completed"}, "security_review": state}
+            marker = {"user": {"login": orch.CODEX_BOT},
+                      "body": "<!-- codex-review-state:v1 " + json.dumps(payload) + " -->"}
+            receipts, _ = orch.review_receipts(None, [code, *reports], self.head, 0, requests)
+            return orch.parse_codex_review([marker], [], [], self.head, 1, receipts, 2)["status"]
+
+        self.assertEqual(status(empty, secure), "passed")
+        self.assertEqual(status({}, secure), "passed")
+        for malformed in ({"status": None}, dict(empty, extra=None)):
+            with self.subTest(malformed=malformed):
+                self.assertEqual(status(malformed, secure), "pending")
+        self.assertEqual(status(empty), "pending")
+        self.assertEqual(status(empty, dict(secure, updated_at="2026-12-06T00:00:00Z")), "pending")
+        self.assertEqual(status(empty, dict(secure, body=secure["body"].replace(self.head, "c" * 40))), "pending")
+        self.assertEqual(status(dict(empty, status="failed"), secure), "failed")
+        for partial in ({"status": "in_progress"}, {"status": "completed"}, {"has_any_findings": False},
+                        {"has_unresolved_findings": True}):
+            with self.subTest(partial=partial):
+                self.assertEqual(status(dict(empty, **partial), secure), "pending")
+
+
 class GatesTest(SandboxTest):
+    def receipt(self, ref, security=False, at="2026-12-05T00:00:00Z"):
+        if security:
+            verdict = ("### 🛡️ Codex Security Review\n\n"
+                       "Security review completed. No security issues were found in this pull request.")
+            tail = "[View security finding report](https://example.invalid/report)"
+        else:
+            verdict = "Codex Review: Didn't find any major issues. Can't wait for the next one!"
+            tail = "<details> <summary>ℹ️ About Codex in GitHub</summary>\n\nHelp\n</details>"
+        body = f"<!-- codex-review-receipt:v1 -->\n\n{verdict}\n\n**Reviewed commit:** `{ref}`\n\n{tail}"
+        return {"user": {"login": orch.CODEX_BOT, "type": "Bot"}, "body": body,
+                "created_at": at, "updated_at": at}
+
+    def review_marker(self, **states):
+        return {"user": {"login": orch.CODEX_BOT}, "updated_at": "2026-12-05T00:00:00Z",
+                "body": "<!-- codex-review-state:v1 " + json.dumps(states) + " -->"}
+
+    def receipt_gates(self, head, comments, **changes):
+        self.box.pr(60, head, "60-x")
+        setup = {"policy": {}, "comments": {"60": comments}, "commits": [head],
+                 "commit_date": "2026-12-03T00:00:00Z"}
+        setup.update(changes)
+        self.box.update(**setup)
+        return self.box.orch("gates", "--pr", "60", "--sha", head)
+
+    def test_clean_receipts_finish_second_round_despite_stale_code_summary(self):
+        previous = "a" * 40
+        head = "0123456789" + "f" * 30
+        first = self.thread(previous, "P2", True, True)
+        marker = self.review_marker(
+            code_review={"commit_sha": previous, "status": "completed", "has_unresolved_findings": True},
+            security_review={"commit_sha": head, "status": "completed"})
+        comments = [
+            {"body": "@codex review", "created_at": "2026-12-01T00:00:00Z"},
+            marker,
+            {"body": "@codex review", "created_at": "2026-12-04T00:00:00Z"},
+            {"body": "@codex security review", "created_at": "2026-12-04T00:00:01Z"},
+            self.receipt(head[:10]), self.receipt(head[:10], security=True),
+        ]
+        result = self.receipt_gates(head, comments, pages=[[first]])
+        self.assertEqual((result["reviewRound"], result["codex"], result["gatesPassed"]), (2, "passed", True))
+        lookups = [call for call in self.box.calls() if "repos/owner/repo/commits/" + head[:10] in call]
+        self.assertEqual(len(lookups), 1)
+        first["isResolved"] = False
+        blocked = self.receipt_gates(head, comments, pages=[[first]])
+        self.assertEqual(blocked["codex"], "findings")
+        self.assertFalse(blocked["gatesPassed"])
+        comments.append({"body": "@codex review", "created_at": "2026-12-06T00:00:00Z"})
+        self.assertEqual(self.receipt_gates(head, comments, pages=[[first]])["codex"], "round limit exceeded")
+
+    def test_receipt_needs_its_own_request_and_security_evidence(self):
+        head = "b" * 40
+        code = self.receipt(head)
+        security = self.receipt(head, security=True)
+        request = {"body": "@codex review", "created_at": "2026-12-04T00:00:00Z"}
+        secure = {"body": "@codex security review", "created_at": "2026-12-04T00:00:01Z"}
+        summary = self.review_marker(code_review={"commit_sha": head, "status": "completed"})
+        secured = self.review_marker(security_review={"commit_sha": head, "status": "completed"})
+        stale = dict(secured, updated_at=request["created_at"])
+        later = dict(secure, created_at="2026-12-06T00:00:00Z")
+        for comments in ([code], [request, security], [request, secure, code],
+                         [request, secure, security], [request, secure, summary],
+                         [request, secure, code, stale], [request, secure, code, security, later]):
+            with self.subTest(comments=comments):
+                self.assertFalse(self.receipt_gates(head, comments)["gatesPassed"])
+        for comments in ([request, code], [request, secure, code, security], [request, secure, code, secured],
+                         [request, secure, summary, code, security]):
+            with self.subTest(comments=comments):
+                result = self.receipt_gates(head, comments)
+                self.assertEqual((result["gatesPassed"], result["reviewRound"]), (True, 1))
+
+    def test_security_report_footer_accepts_visibility_note_but_not_conflicting_evidence(self):
+        head = "b" * 40
+        comments = [
+            {"body": "@codex review", "created_at": "2026-12-04T00:00:00Z"},
+            {"body": "@codex security review", "created_at": "2026-12-04T00:00:01Z"},
+            self.receipt(head),
+        ]
+        report = self.receipt(head[:10], security=True)
+        note = "_Only the user who started this review can view the report in Codex._"
+        details = "<details> <summary>ℹ️ About Codex security reviews in GitHub</summary>\n<br/>\n\nHelp\n</details>"
+        for paragraph in ("Security review failed.", "**Reviewed commit:** `aaaaaaaaaa`", note):
+            with self.subTest(paragraph=paragraph):
+                body = "\n\n".join((report["body"], paragraph, details))
+                result = self.receipt_gates(head, comments + [dict(report, body=body)])
+                self.assertEqual(result["gatesPassed"], paragraph == note)
+
+    def test_previous_receipt_finishes_only_its_own_round_after_a_push(self):
+        previous = "a" * 40
+        head = "b" * 40
+        request = {"body": "@codex review", "created_at": "2026-11-28T00:00:00Z"}
+        receipt = self.receipt(previous[:10], at="2026-11-29T00:00:00Z")
+        first = self.receipt_gates(head, [request, receipt], commits=[previous, head],
+                                   commit_date="2026-11-30T00:00:00Z")
+        self.assertEqual((first["reviewRound"], first["codex"]), (1, "second review required"))
+        for _ in range(2):
+            result = self.box.orch("gates", "--pr", "60", "--request-review")
+            self.assertEqual((result["reviewRound"], result["codex"]), (2, "pending"))
+        comments = self.box.state()["comments"]["60"]
+        self.assertEqual(len(comments), 3)
+        marker = self.review_marker(code_review={"commit_sha": previous, "status": "completed"})
+        marker["created_at"] = receipt["created_at"]
+        eyes = {"user": {"login": orch.CODEX_BOT}, "content": "eyes", "created_at": "2026-12-02T00:00:00Z"}
+        for history in (comments, [request, marker, comments[-1]], comments + [marker]):
+            with self.subTest(history=history):
+                self.box.update(comments={"60": history + [self.receipt(head), self.receipt(head)]},
+                                reactions={"60": [eyes]})
+                passed = self.box.orch("gates", "--pr", "60")
+                self.assertEqual((passed["reviewRound"], passed["codex"]), (2, "passed"))
+
+    def test_only_an_unedited_bot_receipt_for_the_requested_revision_counts(self):
+        head = "b" * 40
+        request = {"body": "@codex review", "created_at": "2026-12-04T00:00:00Z"}
+        code = self.receipt(head)
+        for wrong in (
+            dict(code, user={"login": "contributor", "type": "Bot"}),
+            dict(code, user={"login": orch.CODEX_BOT, "type": "User"}),
+            dict(code, updated_at="2026-12-06T00:00:00Z"),
+            dict(code, body=code["body"].replace("v1", "v2")),
+            dict(code, body=code["body"].replace("Didn't find any", "Found")),
+            dict(code, body=code["body"].replace("Can't wait for the next one!", "One issue remains.")),
+            dict(code, body=code["body"].split("<details>")[0] + "Review failed."),
+            self.receipt(head, at="2026-12-05"),
+            self.receipt(head[:7]), self.receipt(head + "f"), self.receipt("c" * 40),
+            self.receipt(head, at=request["created_at"]),
+        ):
+            with self.subTest(wrong=wrong):
+                self.assertEqual(self.receipt_gates(head, [request, wrong])["codex"], "pending")
+        later = dict(request, created_at="2026-12-06T00:00:00Z")
+        pending = self.receipt_gates(head, [request, code, later])
+        self.assertEqual((pending["reviewRound"], pending["codex"]), (2, "pending"))
+        for ending in (":+1:", "Breezy!"):
+            body = code["body"].replace("Can't wait for the next one!", ending)
+            self.assertTrue(self.receipt_gates(head, [request, dict(code, body=body)])["gatesPassed"])
+
+    def test_receipt_prefix_must_resolve_uniquely_to_the_still_current_head(self):
+        head = "a" * 40
+        other = head[:10] + "e" * 30
+        comments = [{"body": "@codex review", "created_at": "2026-12-04T00:00:00Z"},
+                    self.receipt(head[:10])]
+        self.assertFalse(self.receipt_gates(head, comments, commits=[other])["gatesPassed"])
+        ambiguous = self.receipt_gates(head, comments, commits=[head, other])
+        self.assertIn("ambiguous", ambiguous["error"])
+        moved = self.receipt_gates(head, comments, move_to=other)
+        self.assertFalse(moved["gatesPassed"])
+        self.assertIn("head changed", moved["outcome"])
+
+    def test_clean_receipts_cannot_override_current_review_state(self):
+        head = "b" * 40
+        comments = [
+            {"body": "@codex review", "created_at": "2026-12-04T00:00:00Z"},
+            {"body": "@codex security review", "created_at": "2026-12-04T00:00:01Z"},
+            self.receipt(head), self.receipt(head, security=True),
+        ]
+        for kind in ("code_review", "security_review"):
+            for state in ("in_progress", "cancelled", "failed", "skipped", "completed"):
+                with self.subTest(kind=kind, state=state):
+                    review = {"commit_sha": head, "status": state, "has_unresolved_findings": state == "completed"}
+                    marker = self.review_marker(**{kind: review})
+                    result = self.receipt_gates(head, comments + [marker])
+                    self.assertFalse(result["gatesPassed"])
+                    self.assertEqual(result["reviewRound"], 1)
+        current = self.thread(head, "P2", True, True)
+        current["comments"]["nodes"][0]["pullRequestReview"]["submittedAt"] = "2026-12-05T00:00:00Z"
+        unresolved = self.review_marker(code_review={"commit_sha": head, "status": "completed",
+                                                     "has_unresolved_findings": True})
+        result = self.receipt_gates(head, comments + [unresolved], pages=[[current]])
+        self.assertEqual((result["reviewRound"], result["codex"]), (1, "findings"))
+
     def thread(self, sha, severity="P1", resolved=False, answered=False):
         root = {"author": {"__typename": "Bot", "login": orch.CODEX_BOT.removesuffix("[bot]")}, "originalCommit": {"oid": sha},
                 "path": "x.py", "originalLine": 3, "url": "url", "body": f"**{severity} Badge  Handle empty input**",
