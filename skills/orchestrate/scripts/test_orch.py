@@ -825,6 +825,58 @@ class WorktreeAndSyncTest(SandboxTest):
         self.assertEqual(sh(worktree, "git", "status", "--porcelain"), "")
 
 
+class ReceiptTest(unittest.TestCase):
+    head = "b" * 40
+
+    def receipt(self, verdict):
+        at = "2026-12-05T00:00:00Z"
+        return {"user": {"login": orch.CODEX_BOT, "type": "Bot"}, "created_at": at, "updated_at": at,
+                "body": f"<!-- codex-review-receipt:v1 -->\n\n{verdict}\n\n**Reviewed commit:** `{self.head}`"}
+
+    def test_only_known_clean_code_endings_count(self):
+        endings = (
+            "", ":+1:", "Bravo.", "Can't wait for the next one!", "Keep it up!", "Delightful!",
+            "Another round soon, please!", "More of your lovely PRs please.", "Keep them coming!",
+            "Nice work!", ":rocket:", "Breezy!", "Hooray!", ":tada:", "Chef's kiss.",
+            "What shall we delve into next?", "You're on a roll.", "Swish!",
+            "Already looking forward to the next diff.",
+        )
+        unknown = ("Good.", "Bravo!", "Nice work! One issue remains.", "Keep it up!\nReview failed.")
+        for ending in endings + unknown:
+            with self.subTest(ending=ending):
+                verdict = f"Codex Review: Didn't find any major issues. {ending}".rstrip()
+                receipts, _ = orch.review_receipts(None, [self.receipt(verdict)], self.head, 0, {"code_review": [1]})
+                self.assertEqual("code_review" in receipts, ending in endings)
+
+    def test_only_an_empty_security_placeholder_can_be_supplied_by_a_clean_receipt(self):
+        empty = {"commit_sha": None, "status": None, "has_any_findings": None, "has_unresolved_findings": None}
+        code = self.receipt("Codex Review: Didn't find any major issues.")
+        secure = self.receipt("### 🛡️ Codex Security Review\n\n"
+                              "Security review completed. No security issues were found in this pull request.")
+        requests = {"code_review": [1], "security_review": [2]}
+
+        def status(state, *reports):
+            payload = {"code_review": {"commit_sha": "a" * 40, "status": "completed"}, "security_review": state}
+            marker = {"user": {"login": orch.CODEX_BOT},
+                      "body": "<!-- codex-review-state:v1 " + json.dumps(payload) + " -->"}
+            receipts, _ = orch.review_receipts(None, [code, *reports], self.head, 0, requests)
+            return orch.parse_codex_review([marker], [], [], self.head, 1, receipts, 2)["status"]
+
+        self.assertEqual(status(empty, secure), "passed")
+        self.assertEqual(status({}, secure), "passed")
+        for malformed in ({"status": None}, dict(empty, extra=None)):
+            with self.subTest(malformed=malformed):
+                self.assertEqual(status(malformed, secure), "pending")
+        self.assertEqual(status(empty), "pending")
+        self.assertEqual(status(empty, dict(secure, updated_at="2026-12-06T00:00:00Z")), "pending")
+        self.assertEqual(status(empty, dict(secure, body=secure["body"].replace(self.head, "c" * 40))), "pending")
+        self.assertEqual(status(dict(empty, status="failed"), secure), "failed")
+        for partial in ({"status": "in_progress"}, {"status": "completed"}, {"has_any_findings": False},
+                        {"has_unresolved_findings": True}):
+            with self.subTest(partial=partial):
+                self.assertEqual(status(dict(empty, **partial), secure), "pending")
+
+
 class GatesTest(SandboxTest):
     def receipt(self, ref, security=False, at="2026-12-05T00:00:00Z"):
         if security:

@@ -996,10 +996,25 @@ def review_states(comments):
             yield entry, payload
 
 
+EMPTY_REVIEW_STATE = {
+    "commit_sha": None,
+    "status": None,
+    "has_any_findings": None,
+    "has_unresolved_findings": None,
+}
+
+CODE_REVIEW_ENDINGS = {
+    ":+1:", "Bravo.", "Can't wait for the next one!", "Keep it up!", "Delightful!",
+    "Another round soon, please!", "More of your lovely PRs please.", "Keep them coming!",
+    "Nice work!", ":rocket:", "Breezy!", "Hooray!", ":tada:", "Chef's kiss.",
+    "What shall we delve into next?", "You're on a roll.", "Swish!",
+    "Already looking forward to the next diff.",
+}
+
 REVIEW_RECEIPT = re.compile(
     r"<!-- codex-review-receipt:v1 -->\n\n"
     r"(?:(?P<code>Codex Review: Didn't find any major issues\."
-    r"(?: Can't wait for the next one!| :\+1:| Breezy!)?)"
+    r"(?: (?P<ending>[^\n]+))?)"
     r"|### 🛡️ Codex Security Review\n\n"
     r"Security review completed\. No security issues were found in this pull request\.)"
     r"\n\n\*\*Reviewed commit:\*\* `(?P<ref>[0-9a-f]{10}|[0-9a-f]{40})`"
@@ -1035,6 +1050,8 @@ def review_receipts(repo, comments, sha, since, requests):
         body = (entry.get("body") or "").strip().replace("\r\n", "\n")
         match = REVIEW_RECEIPT.fullmatch(body)
         if not match or body.count("**Reviewed commit:**") != 1:
+            continue
+        if match["ending"] and match["ending"] not in CODE_REVIEW_ENDINGS:
             continue
         kind = "code_review" if match["code"] else "security_review"
         ref = match["ref"]
@@ -1083,6 +1100,7 @@ def parse_codex_review(comments, inline, reactions, sha, reaction_since, receipt
             "excerpt": excerpt,
         })
     states = {}
+    missing_commit = []
     foreign = False
     security_fresh = False
     for entry, payload in review_states(comments):
@@ -1095,11 +1113,15 @@ def parse_codex_review(comments, inline, reactions, sha, reaction_since, receipt
                     security_fresh = date and parse_time(date).timestamp() > security_since
             elif review.get("commit_sha"):
                 foreign = True
+            elif review and review != EMPTY_REVIEW_STATE:
+                missing_commit.append(review)
     for key in receipts:
         states.setdefault(key, {"status": "completed"})
     reviews = list(states.values())
-    if any(r.get("status") in ("failed", "error", "cancelled", "canceled") for r in reviews):
+    if any(r.get("status") in ("failed", "error", "cancelled", "canceled") for r in reviews + missing_commit):
         return {"status": "failed", "findings": findings}
+    if missing_commit:
+        return {"status": "pending", "findings": findings}
     code, security = states.get("code_review"), states.get("security_review")
     if security_since is not None and (
         not security or security.get("status") != "completed"
