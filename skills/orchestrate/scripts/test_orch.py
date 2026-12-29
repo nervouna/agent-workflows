@@ -1182,6 +1182,81 @@ class ClaudeCodeUsageTest(unittest.TestCase):
         self.assertIn(os.path.join(self.home, "projects"), str(caught.exception))
 
 
+class CodexForkUsageTest(unittest.TestCase):
+    def record(self, second, kind, **payload):
+        return {"timestamp": f"2026-11-30T00:00:{second:02d}Z", "type": kind, "payload": payload}
+
+    def count(self, second, total_input, cached, output):
+        return self.record(second, "event_msg", type="token_count", info={
+            "total_token_usage": {"input_tokens": total_input, "cached_input_tokens": cached, "output_tokens": output},
+            "last_token_usage": {"input_tokens": 50, "output_tokens": 7},
+        })
+
+    def setUp(self):
+        self.child = self.record(0, "session_meta", id="child", forked_from_id="parent")
+        self.parent = self.record(1, "session_meta", id="parent")
+        self.history = [
+            self.record(1, "turn_context", model="parent-model"),
+            self.record(2, "response_item", type="function_call"),
+            self.record(2, "response_item", type="custom_tool_call"),
+        ]
+        self.boundary = [
+            self.record(3, "event_msg", type="turn_aborted"),
+            self.record(3, "response_item", type="message"),
+            self.record(3, "response_item", type="reasoning"),
+            self.record(4, "event_msg", type="thread_settings_applied"),
+        ]
+        self.work = [
+            self.record(5, "event_msg", type="task_started"),
+            self.record(5, "turn_context", model="child-model"),
+            self.record(6, "response_item", type="function_call"),
+            self.count(7, 100, 40, 7),
+            self.record(8, "event_msg", type="task_started"),
+            self.record(8, "turn_context", model="next-model"),
+            self.record(9, "response_item", type="mcp_tool_call"),
+            self.count(10, 220, 75, 14),
+        ]
+
+    def test_child_excludes_replayed_parent_history_even_inside_the_window(self):
+        records = [self.child, self.parent, *self.history, *self.boundary, *self.work]
+        full = usage.summarize_records("file", records)
+        self.assertEqual((full["conversation_id"], full["tool_calls"]), ("child", 2))
+        self.assertEqual(full["models"], ["child-model", "next-model"])
+        self.assertEqual((full["turns"], full["total_tokens"], full["last_context_tokens"]), (2, 234, 50))
+        self.assertEqual((full["started_at"], full["ended_at"]), (self.child["timestamp"], self.work[-1]["timestamp"]))
+        self.assertEqual(full["duration_seconds"], 10.0)
+        copied = usage.parse_window("2026-11-30T00:00:01Z", "2026-11-30T00:00:04Z")
+        self.assertEqual(usage.summarize_records("file", records, window=copied), usage.empty_summary("child"))
+        later = usage.parse_window("2026-11-30T00:00:08Z", "2026-11-30T00:00:11Z")
+        second = usage.summarize_records("file", records, window=later)
+        self.assertEqual((second["conversation_id"], second["models"]), ("child", ["next-model"]))
+        self.assertEqual((second["input_tokens"], second["cache_read_tokens"], second["output_tokens"]), (85, 35, 7))
+        self.assertEqual((second["turns"], second["total_tokens"], second["tool_calls"]), (1, 127, 1))
+        self.assertEqual(second["duration_seconds"], 2.0)
+
+    def test_only_a_matching_parent_header_and_complete_handoff_allow_trimming(self):
+        plain = self.record(0, "session_meta", id="child")
+        unrelated = self.record(1, "session_meta", id="another")
+        start = self.record(1, "event_msg", type="task_started")
+        for case, prefix, boundary in [
+            ("standalone", [plain], self.boundary),
+            ("not a fork", [plain, self.parent], self.boundary),
+            ("resumed", [self.child], self.boundary),
+            ("unmatched parent", [self.child, unrelated], self.boundary),
+            ("late parent", [self.child, start, self.parent], self.boundary),
+            ("already started", [self.child, self.parent, start], self.boundary),
+            ("no abort", [self.child, self.parent], self.boundary[1:]),
+            ("no settings", [self.child, self.parent], self.boundary[:-1]),
+        ]:
+            with self.subTest(case=case):
+                records = [*prefix, *self.history, *boundary, *self.work]
+                summary = usage.summarize_records("file", records)
+                self.assertEqual(summary["models"], ["parent-model", "child-model", "next-model"])
+                self.assertEqual((summary["tool_calls"], summary["total_tokens"]), (4, 234))
+        incomplete = [self.child, self.parent, *self.history, *self.boundary]
+        self.assertEqual(usage.summarize_records("file", incomplete)["tool_calls"], 2)
+
+
 class UsageWindowTest(unittest.TestCase):
     def setUp(self):
         self.dir = tempfile.mkdtemp(prefix="orch-window-")
