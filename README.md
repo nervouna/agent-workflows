@@ -19,6 +19,7 @@ This is a personal project: the workflows its author uses, published so others c
 | [app-icon-design](skills/app-icon-design/SKILL.md) | Designs app icons and builds Apple Icon Composer documents (`.icon`) |
 | [apple-signing-workflow](skills/apple-signing-workflow/SKILL.md) | Builds, signs and verifies Apple platform apps against the intended team |
 | [context-diet](skills/context-diet/SKILL.md) | Turns checkable agent instructions into tests and lint rules, and keeps the remaining text only if a blind ablation shows it helps |
+| [deliver](skills/deliver/SKILL.md) | Tracks progress on GitHub and requires independent PR review. The agent can implement directly or delegate |
 | [orchestrate](skills/orchestrate/SKILL.md) | Runs a project through GitHub issues and pull requests, one isolated implementer agent per issue |
 | [repo-storefront](skills/repo-storefront/SKILL.md) | Makes public GitHub repositories presentable: README top, community files, screenshots, settings |
 | [simq](skills/simq/SKILL.md) | A machine-wide queue for iOS simulator test runs on a Mac |

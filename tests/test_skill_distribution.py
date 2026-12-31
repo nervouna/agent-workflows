@@ -13,6 +13,7 @@ PUBLIC_SKILLS = {
     "app-icon-design",
     "apple-signing-workflow",
     "context-diet",
+    "deliver",
     "orchestrate",
     "repo-storefront",
     "simq",
@@ -43,6 +44,13 @@ def test_public_skill_metadata() -> None:
         names.append(name)
     assert len(names) == len(set(names))
     assert set(names) == PUBLIC_SKILLS
+
+
+def test_deliver_requires_explicit_invocation_in_codex() -> None:
+    path = ROOT / "skills/deliver/agents/openai.yaml"
+    ui = yaml.safe_load(path.read_text(encoding="utf-8"))
+    assert ui["policy"]["allow_implicit_invocation"] is False
+    assert "$deliver" in ui["interface"]["default_prompt"]
 
 
 def test_catalog_covers_public_skills_with_valid_links() -> None:
