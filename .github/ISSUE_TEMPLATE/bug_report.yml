@@ -34,6 +34,7 @@ body:
         - app-icon-design
         - apple-signing-workflow
         - context-diet
+        - deliver
         - orchestrate
         - repo-storefront
         - simq

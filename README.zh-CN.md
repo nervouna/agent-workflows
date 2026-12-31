@@ -19,6 +19,7 @@
 | [app-icon-design](skills/app-icon-design/SKILL.md) | 设计应用图标，制作 Apple Icon Composer 文档（`.icon`） |
 | [apple-signing-workflow](skills/apple-signing-workflow/SKILL.md) | 按预期团队构建、签名并验证 Apple 平台应用 |
 | [context-diet](skills/context-diet/SKILL.md) | 把能机械检查的 agent 指令转成测试和 lint 规则，剩下的文本只有在盲测消融证明有用时才保留 |
+| [deliver](skills/deliver/SKILL.md) | 在 GitHub 记录进度，合并前必须通过独立 PR 审查。主代理可直接实现或按需分工 |
 | [orchestrate](skills/orchestrate/SKILL.md) | 通过 GitHub issue 和 PR 推进项目，每个 issue 派一个隔离的实现 agent |
 | [repo-storefront](skills/repo-storefront/SKILL.md) | 让公开 GitHub 仓库对访客友好：README 开头、社区文件、截图、仓库设置 |
 | [simq](skills/simq/SKILL.md) | Mac 上全机共用的 iOS 模拟器测试队列 |
