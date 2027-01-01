@@ -1038,6 +1038,10 @@ class MilestoneLeftoversBriefTest(SandboxTest):
 
 
 class CodexUsageTest(unittest.TestCase):
+    session = "11111111-1111-7111-8111-111111111111"
+    segment = "22222222-2222-7222-8222-222222222222"
+    other = "33333333-3333-7333-8333-333333333333"
+
     def setUp(self):
         self.home = tempfile.mkdtemp(prefix="orch-codex-")
 
@@ -1049,6 +1053,71 @@ class CodexUsageTest(unittest.TestCase):
         with open(path, "w") as handle:
             handle.write("".join(json.dumps(r) + "\n" for r in records))
 
+    def collect(self, *argv):
+        return usage.collect(usage.parse_args([
+            "--codex-home", self.home, "--app-data-dir", self.home,
+            "--pi-session-dir", os.path.join(self.home, "pi"), "--claude-config-dir", self.home, *argv,
+        ]))
+
+    def rollout(self, folder, name, session, *counts):
+        path = os.path.join(self.home, folder, f"rollout-2026-11-30T00-00-00-{name}.jsonl")
+        records = [{"type": "session_meta", "payload": {"id": session}}]
+        for minute, total_input, cached, output in counts:
+            at = f"2026-11-30T00:{minute:02d}:00Z"
+            records.append({"timestamp": at, "type": "response_item", "payload": {"type": "function_call"}})
+            records.append({"timestamp": at, "type": "event_msg", "payload": {"type": "token_count", "info": {
+                "total_token_usage": {"input_tokens": total_input, "cached_input_tokens": cached, "output_tokens": output},
+                "last_token_usage": {"input_tokens": 10, "output_tokens": 1}}}})
+        self.write(path, records)
+        return path
+
+    def test_resumed_rollouts_count_each_source_once_and_restart_totals(self):
+        original = self.rollout("archived_sessions", self.session, self.session, (5, 100, 40, 7), (10, 180, 65, 10))
+        resumed = self.rollout("sessions/2026/11/30", f"{self.session}_{self.segment}", self.session,
+                               (20, 50, 25, 3), (30, 90, 40, 7))
+        with open(resumed, "a") as handle:
+            handle.write(json.dumps({"type": "session_meta", "payload": {"id": self.other}}) + "\n")
+        exec_output = os.path.join(self.home, "exec.jsonl")
+        self.write(exec_output, [{"type": "thread.started", "thread_id": self.session},
+                                 {"type": "turn.completed", "usage": {"input_tokens": 999}}])
+        segment = self.collect(resumed)["conversations"][0]
+        self.assertEqual((segment["conversation_id"], segment["total_tokens"]), (self.session, 97))
+        for targets in [(self.session,), (exec_output,), (self.session, resumed, exec_output),
+                        (original, exec_output, self.session)]:
+            with self.subTest(targets=targets):
+                full = self.collect(*targets)
+                self.assertEqual(len(full["conversations"]), 1)
+                self.assertEqual(full["conversations"][0]["conversation_id"], self.session)
+                self.assertEqual((full["aggregate"]["total_tokens"], full["aggregate"]["tool_calls"]), (287, 4))
+                window = self.collect("--since", "2026-11-30T00:10:00Z", "--until", "2026-11-30T00:30:00Z", *targets)
+                totals = window["aggregate"]
+                self.assertEqual((totals["input_tokens"], totals["cache_read_tokens"], totals["output_tokens"]), (80, 50, 6))
+                self.assertEqual((totals["total_tokens"], totals["turns"], totals["tool_calls"]), (136, 2, 2))
+
+    def test_only_continuations_remain_and_an_archive_alias_counts_once(self):
+        first = self.rollout("sessions", f"{self.session}_{self.segment}", self.session, (5, 100, 40, 7))
+        self.rollout("archived_sessions", f"{self.session}_{self.other}", self.session, (10, 50, 20, 3))
+        os.symlink(first, os.path.join(self.home, "archived_sessions", os.path.basename(first)))
+        alias = f"rollout-2026-11-30T00-01-00-{self.session}_{self.segment}.jsonl"
+        os.link(first, os.path.join(self.home, "archived_sessions", alias))
+        totals = self.collect(self.session)["aggregate"]
+        self.assertEqual((totals["total_tokens"], totals["tool_calls"]), (160, 2))
+        self.assertEqual(usage.find_codex_rollouts(self.segment, self.home), [])
+
+    def test_rollout_needs_an_exact_name_and_matching_first_session_id(self):
+        for name in (f"{self.session}0", f"{self.session}0_{self.segment}", f"{self.session}_",
+                     f"{self.session}_backup", f"{self.session}_{self.segment}x",
+                     f"{self.session}_{self.segment}_{self.other}", f"{self.session}_{self.segment.replace('-', '')}"):
+            self.rollout("sessions", name, self.session, (1, 100, 0, 1))
+        self.rollout("sessions", self.session, self.other, (1, 100, 0, 1))
+        misleading = os.path.join(self.home, "sessions", f"rollout-2026-11-30T00-00-00-{self.session}_{self.segment}.jsonl")
+        self.write(misleading, [{"type": "session_meta", "payload": {"id": self.other}},
+                                {"type": "session_meta", "payload": {"id": self.session}}])
+        self.assertEqual(usage.find_codex_rollouts(self.session, self.home), [])
+        legacy = "thread_1.2+test"
+        self.rollout("sessions", legacy, legacy, (1, 100, 0, 1))
+        self.assertEqual(self.collect(legacy)["aggregate"]["total_tokens"], 101)
+
     def test_rollout_by_session_id_and_exec_output_by_path(self):
         session = "01a22893-1049-71e1-8ceb-2d6cf25d8e27"
         self.write(os.path.join(self.home, "sessions", "2026", "11", "30", f"rollout-2026-11-30T02-30-59-{session}.jsonl"), [
@@ -1059,8 +1128,7 @@ class CodexUsageTest(unittest.TestCase):
                 "total_token_usage": {"input_tokens": 1000, "cached_input_tokens": 600, "output_tokens": 50, "total_tokens": 1050},
                 "last_token_usage": {"input_tokens": 800, "cached_input_tokens": 600, "output_tokens": 20}}}},
         ])
-        args = usage.parse_args(["--codex-home", self.home, session])
-        conversation = usage.collect(args)["conversations"][0]
+        conversation = self.collect(session)["conversations"][0]
         self.assertEqual(conversation["models"], ["gpt-x"])
         self.assertEqual((conversation["input_tokens"], conversation["cache_read_tokens"], conversation["output_tokens"]), (400, 600, 50))
         self.assertEqual((conversation["total_tokens"], conversation["tool_calls"], conversation["last_context_tokens"]), (1050, 1, 800))
@@ -1072,16 +1140,16 @@ class CodexUsageTest(unittest.TestCase):
             {"type": "item.completed", "item": {"type": "command_execution"}},
             {"type": "turn.completed", "usage": {"input_tokens": 300, "cached_input_tokens": 100, "output_tokens": 10}},
         ])
-        summary = usage.collect(usage.parse_args(["--codex-home", self.home, exec_output]))["conversations"][0]
+        summary = self.collect(exec_output)["conversations"][0]
         self.assertEqual((summary["conversation_id"], summary["total_tokens"], summary["tool_calls"]), ("not-on-disk", 310, 1))
 
         # An exec output whose session is on disk is read from the richer rollout.
         self.write(exec_output, [{"type": "thread.started", "thread_id": session}])
-        richer = usage.collect(usage.parse_args(["--codex-home", self.home, exec_output]))["conversations"][0]
+        richer = self.collect(exec_output)["conversations"][0]
         self.assertEqual(richer["models"], ["gpt-x"])
 
         # The session named by ID and by its exec output is counted once.
-        both = usage.collect(usage.parse_args(["--codex-home", self.home, session, exec_output]))
+        both = self.collect(session, exec_output)
         self.assertEqual(len(both["conversations"]), 1)
         self.assertEqual(both["aggregate"]["total_tokens"], 1050)
 

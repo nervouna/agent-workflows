@@ -5,6 +5,7 @@ from datetime import datetime, timezone
 import glob
 import json
 import os
+import re
 import sys
 
 ANTIGRAVITY_HOME = "~/.gemini"
@@ -12,6 +13,8 @@ ANTIGRAVITY_HOME = "~/.gemini"
 DEFAULT_PI_AGENT_DIR = "~/.pi/agent"
 
 DEFAULT_CODEX_HOME = "~/.codex"
+
+CODEX_SEGMENT_ID = r"[0-9a-fA-F]{8}(?:-[0-9a-fA-F]{4}){3}-[0-9a-fA-F]{12}"
 
 DEFAULT_CLAUDE_CONFIG_DIR = "~/.claude"
 
@@ -270,15 +273,37 @@ def resolve_codex_home(codex_home):
     return expand(DEFAULT_CODEX_HOME)
 
 
+def codex_source(path):
+    stat = os.stat(path)
+    return stat.st_dev, stat.st_ino
+
+
+def codex_rollout_id(path):
+    try:
+        with open(path, encoding="utf-8") as handle:
+            header = json.loads(next((line for line in handle if line.strip()), ""))
+    except (OSError, ValueError):
+        return None
+    if isinstance(header, dict) and is_codex_rollout([header]):
+        return header["payload"].get("id")
+    return None
+
+
 def find_codex_rollouts(session_id, codex_home):
     """Rollout files of one Codex session; a resumed session can span several."""
-    if not session_id or any(ch in session_id for ch in "*?[]/\\"):
+    if not isinstance(session_id, str) or not session_id or any(ch in session_id for ch in "*?[]/\\"):
         return []
-    matches = []
+    suffix = re.compile(rf"-{re.escape(session_id)}(?:_{CODEX_SEGMENT_ID})?\.jsonl\Z")
+    home = glob.escape(os.fspath(codex_home))
+    matches = {}
     for folder in ("sessions", "archived_sessions"):
-        pattern = os.path.join(codex_home, folder, "**", f"rollout-*-{session_id}.jsonl")
-        matches.extend(glob.glob(pattern, recursive=True))
-    return sorted(set(matches))
+        pattern = os.path.join(home, folder, "**", f"rollout-*-{session_id}*.jsonl")
+        for path in sorted(glob.glob(pattern, recursive=True)):
+            if not suffix.search(os.path.basename(path)) or not os.path.isfile(path):
+                continue
+            if codex_rollout_id(path) == session_id:
+                matches.setdefault(codex_source(path), path)
+    return sorted(matches.values())
 
 
 def resolve_claude_config_dir(claude_config_dir):
@@ -629,6 +654,8 @@ def summarize_codex_rollout(conversation_id, records, window=None):
     """A Codex rollout file: token_count events carry cumulative usage, where
     input_tokens includes cached_input_tokens and total = input + output. With a window,
     the usage is the last total inside it minus the last total before it."""
+    if is_codex_rollout(records):
+        conversation_id = records[0]["payload"].get("id") or conversation_id
     summary = empty_summary(conversation_id)
     bounds = {"earliest": None, "latest": None, "started_at": None, "ended_at": None}
     totals = None
@@ -636,8 +663,6 @@ def summarize_codex_rollout(conversation_id, records, window=None):
     for record in records:
         payload = record.get("payload")
         record_type = record.get("type")
-        if record_type == "session_meta" and isinstance(payload, dict) and payload.get("id"):
-            summary["conversation_id"] = payload["id"]
         if not in_window(record.get("timestamp"), window):
             if (
                 window is not None
@@ -848,20 +873,14 @@ def merge_summaries(conversation_id, summaries):
     return merged
 
 
-def summarized_sources(paths, codex_home=None):
-    """The files a summary actually reads: a `codex exec --json` file stands for its session's
-    rollouts when those exist. Two targets with the same sources are the same session."""
-    sources = []
-    for path in [paths] if isinstance(paths, str) else paths:
-        records = load_jsonl(path)
-        if not is_codex_rollout(records) and is_codex_exec_output(records):
-            thread = summarize_codex_exec_output(None, records)["conversation_id"]
-            rollouts = find_codex_rollouts(thread, resolve_codex_home(codex_home))
-            if rollouts:
-                sources.extend(rollouts)
-                continue
-        sources.append(path)
-    return tuple(sorted(set(os.path.realpath(source) for source in sources)))
+def codex_rollout_sources(paths, codex_home):
+    records = load_jsonl(paths[0])
+    if is_codex_rollout(records):
+        return paths
+    if is_codex_exec_output(records):
+        thread = summarize_codex_exec_output(None, records)["conversation_id"]
+        return find_codex_rollouts(thread, resolve_codex_home(codex_home))
+    return []
 
 
 def summarize_records(conversation_id, records, codex_home=None, window=None):
@@ -940,7 +959,8 @@ def collect(args):
     window = parse_window(getattr(args, "since", None), getattr(args, "until", None))
     summaries = []
     missing = []
-    seen = set()
+    targets = {}
+    covered_rollouts = set()
     # A forked Claude Code session repeats its parent's records: named together, they count once.
     claimed = new_claimed()
     for target in args.targets:
@@ -951,12 +971,20 @@ def collect(args):
                 raise
             missing.append({"target": target, "error": str(error)})
             continue
-        # The same session named twice (by ID and by path, by an exec output file, or by two
-        # jobs) is counted once: compare the files the summary would read.
-        key = summarized_sources(paths, getattr(args, "codex_home", None))
-        if key in seen:
+        if isinstance(paths, str):
+            paths = [paths]
+        rollouts = codex_rollout_sources(paths, getattr(args, "codex_home", None))
+        if rollouts:
+            paths = rollouts
+            key = tuple(sorted(codex_source(path) for path in paths))
+            if len(key) > 1:
+                covered_rollouts.update(key)
+        else:
+            key = tuple(sorted(set(os.path.realpath(path) for path in paths)))
+        targets.setdefault(key, (conversation_id, paths))
+    for key, (conversation_id, paths) in targets.items():
+        if len(key) == 1 and key[0] in covered_rollouts:
             continue
-        seen.add(key)
         summaries.append(
             summarize_transcript(
                 conversation_id, paths, getattr(args, "codex_home", None), window, claimed
