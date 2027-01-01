@@ -625,19 +625,47 @@ def empty_summary(conversation_id):
     }
 
 
+def codex_event_type(record):
+    payload = record.get("payload")
+    if record.get("type") == "event_msg" and isinstance(payload, dict):
+        return payload.get("type")
+    return None
+
+
+def codex_session_records(records):
+    if not is_codex_rollout(records) or not is_codex_rollout(records[1:2]):
+        return records
+    child = records[0]["payload"]
+    parent_id = child.get("forked_from_id")
+    if not isinstance(parent_id, str) or not parent_id or not child.get("id"):
+        return records
+    if parent_id == child["id"] or parent_id != records[1]["payload"].get("id"):
+        return records
+    aborted = False
+    for index in range(2, len(records)):
+        event = codex_event_type(records[index])
+        if event == "turn_aborted":
+            aborted = True
+        elif event == "task_started":
+            if aborted and codex_event_type(records[index - 1]) == "thread_settings_applied":
+                return [records[0], *records[index:]]
+            break
+    return records
+
+
 def summarize_codex_rollout(conversation_id, records, window=None):
     """A Codex rollout file: token_count events carry cumulative usage, where
     input_tokens includes cached_input_tokens and total = input + output. With a window,
     the usage is the last total inside it minus the last total before it."""
+    if is_codex_rollout(records):
+        conversation_id = records[0]["payload"].get("id") or conversation_id
     summary = empty_summary(conversation_id)
     bounds = {"earliest": None, "latest": None, "started_at": None, "ended_at": None}
     totals = None
     baseline = None
-    for record in records:
+    for record in codex_session_records(records):
         payload = record.get("payload")
         record_type = record.get("type")
-        if record_type == "session_meta" and isinstance(payload, dict) and payload.get("id"):
-            summary["conversation_id"] = payload["id"]
         if not in_window(record.get("timestamp"), window):
             if (
                 window is not None
